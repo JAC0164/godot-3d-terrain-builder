@@ -6,7 +6,7 @@
 
 - **Comparaison A/B :** le code d'avant le plan (1946b7e, copié dans le dossier temporaire) contre le code actuel. Mêmes outils, lancés en alternance (nouveau, ancien, nouveau, ancien), car ce PC varie d'environ ×1,5 d'une exécution à l'autre.
 - **Machine :** PC portable (Iris Xe), Godot 4.7.2, rendu Mobile, fenêtre hors écran.
-- **Téléphone :** il n'était pas branché, donc il n'a pas été mesuré. Un téléphone de milieu de gamme (Tecno, Helio G99) est environ 3× plus lent que ce PC côté CPU.
+- **Téléphone :** mesuré le 2026-11-28, après les corrections 1 à 3 (voir « Téléphone » en bas). Un téléphone de milieu de gamme (Tecno, Helio G99) est environ 3× plus lent que ce PC côté CPU.
 - **Outils :**
   - `profile_stream_frames`, `profile_memory`, `audit_perf` et `profile_load_steps` (existants) ;
   - `tools/profile_game_api.gd`, nouveau : il mesure l'API de jeu des phases 2 et 3.
@@ -100,7 +100,7 @@ savanna 192 runtime defaults commit steps (ms): … roads near true | … | road
 
 ## Non vérifié
 
-- **Le téléphone :** les phases 1 à 4 n'y ont pas été mesurées, en particulier le shader du sol texturé (phases 1a et 4a). Sur Mali, c'est le remplissage des pixels qui coûte. Il faut lancer la série `final` de `phone_bench` quand le Tecno est branché.
+- **Le téléphone :** mesuré depuis, voir « Téléphone » en bas. Seul le shader du sol texturé (phases 1a et 4a) n'y a pas été mesuré seul.
 - **Le sol texturé sur PC :** cet audit a mesuré la savane non texturée. `check_splat_reads` prouve seulement que l'image ne change pas.
 
 ## Ordre conseillé
@@ -139,4 +139,40 @@ Mesuré avec `tools/profile_game_api.gd` sur le même PC, avant et après.
 **Reste :**
 - un trou **sur** une rivière recalcule toujours son lit (environ 105 ms sur 1 024 cases) ;
 - sur une savane construite entière, la reconstruction des chunks prend environ 15 ms par chunk ;
-- le constat 4 (taille de la sauvegarde) et le bench du téléphone.
+- le constat 4 (taille de la sauvegarde).
+
+## Téléphone (2026-11-28, après les corrections)
+
+**Appareil :** Tecno CL6k (Mali-G57 MC2, 2436 × 1080), APK de debug du code actuel, `bench/phone_bench.gd`.
+
+**Pas de vrai A/B :** la série avec le code d'avant le plan n'a pas tourné, car le téléphone s'est débranché, et on a décidé de s'arrêter là. La comparaison ci-dessous utilise la série `final` du 2026-11-23, faite avant le plan. D'autres commits ont eu lieu entre les deux (sol texturé, thème dans le biome), et la chaleur du téléphone varie d'un jour à l'autre. Elle montre donc une tendance, pas une mesure exacte.
+
+**Savane 192, série `final` (moyenne des 9 vues) :**
+
+| Run | GPU 2026-11-23 | GPU maintenant | Image maintenant | Triangles maintenant |
+|---|---|---|---|---|
+| Référence | 26,5 ms | **22,9 ms** | 25,4 ms | 182 k (−3 %) |
+| Échelle de rendu 1 | 22,7 ms | **19,7 ms** | 22,4 ms | 182 k |
+| Sans glow | 28,7 ms | **24,0 ms** | 26,4 ms | 182 k |
+| Sans ombres | 20,4 ms | **17,8 ms** | 22,7 ms | 116 k |
+| Référence (dérive) | 26,9 ms | **22,9 ms** | 25,3 ms | 182 k |
+
+- **Le GPU baisse de 13 à 16 %** sur chaque run. Les draw calls sont identiques (153, ou 112 sans ombres).
+- **Le chargement ne change pas :** sol prêt en 3,8 – 7,5 s (le premier run paie le cache des shaders), tout fini en 19 – 23 s, contre 18 – 24 s avant.
+- **La dérive est nulle :** les deux runs de référence donnent 22,9 ms, donc le téléphone n'a pas chauffé pendant la série.
+
+**Monde ouvert 1 024, série `big_world` (marche puis course, avec les ombres) :**
+
+| Run | GPU | Image | p50 | p99 | Images > 33 ms | Blocages | Terrain prêt | RAM |
+|---|---|---|---|---|---|---|---|---|
+| Référence | 23,2 ms | 27,3 ms | 31,1 ms | 41,0 ms | 38 % | 0 | 4,3 s | 85 Mo |
+| `ready_budget_ms` 50 | 23,2 ms | 27,4 ms | 31,2 ms | 41,9 ms | 38 % | 0 | 2,6 s | 85 Mo |
+| `ready_budget_ms` 0 | 23,2 ms | 27,2 ms | 31,3 ms | 42,9 ms | 38 % | 0 | 2,7 s | 85 Mo |
+| Échelle 0,75 | 20,1 ms | 25,1 ms | 23,4 ms | 38,8 ms | 31 % | 0 | 2,5 s | 85 Mo |
+| Référence (dérive) | 23,1 ms | 27,1 ms | 31,1 ms | 41,2 ms | 39 % | 0 | 2,7 s | 85 Mo |
+
+- **Environ 37 fps avec les ombres**, sans aucun blocage du joueur sur un chunk pas encore prêt. Le jeu de test coupe les ombres sur téléphone, ce qui donnait 52 – 54 fps lors du travail sur le monde ouvert.
+- **Le streaming ne fait pas de saccade :** le p99 reste à 41 – 43 ms quel que soit le budget de chargement.
+- **La limite est le GPU** (remplissage des pixels sur Mali). Baisser l'échelle de rendu à 0,75 aide plus que tout réglage du terrain.
+
+**Verdict téléphone :** pas de régression. La tendance est même meilleure qu'avant le plan, et le monde ouvert tient sans blocage. Le sol texturé (phases 1a et 4a) n'a pas été mesuré seul : ces deux scènes utilisent le sol non texturé.
