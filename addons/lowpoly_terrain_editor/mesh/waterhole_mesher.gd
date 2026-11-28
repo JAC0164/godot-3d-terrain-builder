@@ -31,21 +31,28 @@ const TILT := 0.035
 ## Adds the depression of every waterhole to `carve` (per-vertex depths, see
 ## RiverMesher.compute_carve). Digging keeps the deepest value; the lip only
 ## raises vertices that nothing digs.
-static func add_carve(terrain: Node3D, carve: PackedFloat32Array) -> void:
+## `window` (grid vertex x / z, end exclusive; empty = the whole grid) limits
+## it to those vertices, after RiverMesher.carve_lines on the same window.
+static func add_carve(terrain: Node3D, carve: PackedFloat32Array, window := Rect2i()) -> void:
 	var resolution: int = Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
 	var world_size: float = Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
 	if resolution < 2 or carve.size() != resolution * resolution:
 		return
 	var spacing := world_size / float(resolution - 1)
 	var half := world_size * 0.5
-	for shape in WaterholeStyle.shapes(terrain):
+	if not window.has_area():
+		window = Rect2i(0, 0, resolution, resolution)
+	var area: Variant = null
+	if window.size.x < resolution or window.size.y < resolution:
+		area = Rect2(Vector2(window.position) * spacing - Vector2(half, half), Vector2(window.size) * spacing)
+	for shape in WaterholeStyle.shapes(terrain, area):
 		if shape.depth <= 0.0 and shape.lip <= 0.0:
 			continue
 		var b := shape.bounds
-		var x0 := clampi(int(floorf((b.position.x + half) / spacing)), 0, resolution - 1)
-		var x1 := clampi(int(ceilf((b.end.x + half) / spacing)), 0, resolution - 1)
-		var z0 := clampi(int(floorf((b.position.y + half) / spacing)), 0, resolution - 1)
-		var z1 := clampi(int(ceilf((b.end.y + half) / spacing)), 0, resolution - 1)
+		var x0 := clampi(int(floorf((b.position.x + half) / spacing)), maxi(window.position.x, 0), resolution - 1)
+		var x1 := clampi(int(ceilf((b.end.x + half) / spacing)), 0, mini(window.end.x, resolution) - 1)
+		var z0 := clampi(int(floorf((b.position.y + half) / spacing)), maxi(window.position.y, 0), resolution - 1)
+		var z1 := clampi(int(ceilf((b.end.y + half) / spacing)), 0, mini(window.end.y, resolution) - 1)
 		for z in range(z0, z1 + 1):
 			for x in range(x0, x1 + 1):
 				var value := shape.carve_at(shape.distance(float(x) * spacing - half, float(z) * spacing - half))

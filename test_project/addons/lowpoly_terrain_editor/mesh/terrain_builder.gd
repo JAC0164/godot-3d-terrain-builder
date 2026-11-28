@@ -48,6 +48,8 @@ var owner_provider: Callable = Callable()
 # Derived data, deliberately not saved into terrain metadata or undo snapshots.
 # Keyed by terrain instance id.
 var _river_carve_cache: Dictionary = {}
+## terrain id -> RiverMesher.river_lines of the cached carve (water levels).
+var _river_lines_cache: Dictionary = {}
 var _feature_collision_cache: Dictionary = {}
 ## Road / river groups kept between edits (FeatureMesher.build_cached),
 ## terrain instance id -> cache. Editor only: the game builds them once.
@@ -305,10 +307,14 @@ func rebuild_area(terrain: Node3D, rect: Rect2, options: Dictionary = {}) -> voi
 	var keys := chunks_for_local_rect(terrain, rect)
 	# A river's level depends on the ground along it: heights changed near a
 	# river (undo of a sculpt stroke) can move its whole channel.
-	if options.get("carve", false) or RiverMesher.any_river_near(terrain, rect):
-		for key in rebuild_river_carve(terrain):
-			if not keys.has(key):
-				keys.append(key)
+	var carved: Array[Vector2i] = []
+	if options.get("carve", false):
+		carved = rebuild_river_carve(terrain)
+	elif RiverMesher.any_river_near(terrain, rect):
+		carved = rebuild_river_carve_near(terrain, rect)
+	for key in carved:
+		if not keys.has(key):
+			keys.append(key)
 	# "details": false = ground only, the details stay as they are (Undo /
 	# Redo of a sculpt stroke: strokes never touch them).
 	var details: bool = options.get("details", true)
@@ -333,9 +339,62 @@ func rebuild_area(terrain: Node3D, rect: Rect2, options: Dictionary = {}) -> voi
 ## Returns the chunks whose carve changed (none when the grid size changed:
 ## the caller rebuilds everything then).
 func rebuild_river_carve(terrain: Node3D) -> Array[Vector2i]:
-	var previous: PackedFloat32Array = _river_carve_cache.get(terrain.get_instance_id(), PackedFloat32Array())
-	var carve := RiverMesher.compute_carve(terrain)
+	var terrain_id := terrain.get_instance_id()
+	var previous: PackedFloat32Array = _river_carve_cache.get(terrain_id, PackedFloat32Array())
+	var resolution: int = terrain.get_meta(Meta.RESOLUTION)
+	var carve := PackedFloat32Array()
+	carve.resize(resolution * resolution)
+	var lines := RiverMesher.river_lines(terrain)
+	if resolution >= 2:
+		RiverMesher.carve_lines(terrain, carve, lines, Rect2i(0, 0, resolution, resolution))
 	WaterholeMesher.add_carve(terrain, carve)
+	_river_lines_cache[terrain_id] = lines
+	return _store_carve(terrain, previous, carve, Rect2i(0, 0, resolution, resolution))
+
+## Same as rebuild_river_carve after the heights changed in `rect` (terrain-
+## local X/Z) and nothing else (rivers, waterholes): only the vertices whose
+## carve can change are recomputed. Those are the edited ones, plus the
+## stretches of river whose water level moved (a level only goes down from
+## each end, so a dip can lower a long reach). Falls back to the whole map
+## when there is no cache yet or the rivers differ from it.
+func rebuild_river_carve_near(terrain: Node3D, rect: Rect2) -> Array[Vector2i]:
+	var terrain_id := terrain.get_instance_id()
+	var resolution: int = terrain.get_meta(Meta.RESOLUTION)
+	var previous: PackedFloat32Array = _river_carve_cache.get(terrain_id, PackedFloat32Array())
+	if previous.size() != resolution * resolution or resolution < 2 or not _river_lines_cache.has(terrain_id):
+		return rebuild_river_carve(terrain)
+	var old_lines: Array[Dictionary] = _river_lines_cache[terrain_id]
+	var lines := RiverMesher.river_lines(terrain)
+	var level_window: Variant = RiverMesher.changed_window(terrain, old_lines, lines)
+	if level_window == null:
+		return rebuild_river_carve(terrain)
+	# The edited vertices (bed = heights - level there), one cell more.
+	var world_size: float = terrain.get_meta(Meta.WORLD_SIZE)
+	var spacing := world_size / float(resolution - 1)
+	var half := world_size * 0.5
+	var x0 := clampi(int(floorf((rect.position.x + half) / spacing)) - 1, 0, resolution)
+	var z0 := clampi(int(floorf((rect.position.y + half) / spacing)) - 1, 0, resolution)
+	var x1 := clampi(int(ceilf((rect.end.x + half) / spacing)) + 2, 0, resolution)
+	var z1 := clampi(int(ceilf((rect.end.y + half) / spacing)) + 2, 0, resolution)
+	var window := Rect2i(x0, z0, x1 - x0, z1 - z0)
+	var level_rect: Rect2i = level_window
+	if level_rect.has_area():
+		window = window.merge(level_rect)
+	# Copy (the cached carve is shared with queries and never written).
+	var carve := previous.duplicate()
+	for z in range(window.position.y, window.end.y):
+		var row := z * resolution
+		for x in range(window.position.x, window.end.x):
+			carve[row + x] = 0.0
+	RiverMesher.carve_lines(terrain, carve, lines, window)
+	WaterholeMesher.add_carve(terrain, carve, window)
+	_river_lines_cache[terrain_id] = lines
+	return _store_carve(terrain, previous, carve, window)
+
+## Caches `carve`, tells the feature cache and the editor stream, and returns
+## the chunks whose carve differs from `previous` (looked for in `window`,
+## grid vertices; none when the grid size changed).
+func _store_carve(terrain: Node3D, previous: PackedFloat32Array, carve: PackedFloat32Array, window: Rect2i) -> Array[Vector2i]:
 	_river_carve_cache[terrain.get_instance_id()] = carve
 	if previous != carve:
 		# Roads and rivers stand on the carved ground.
@@ -349,9 +408,11 @@ func rebuild_river_carve(terrain: Node3D) -> Array[Vector2i]:
 	# Changed vertices, gathered in blocks of 8 x 8, then their chunks.
 	var resolution: int = terrain.get_meta(Meta.RESOLUTION)
 	var blocks: Dictionary = {}
-	for index in carve.size():
-		if carve[index] != previous[index]:
-			blocks[Vector2i((index % resolution) >> 3, (index / resolution) >> 3)] = true
+	for z in range(window.position.y, window.end.y):
+		var row := z * resolution
+		for x in range(window.position.x, window.end.x):
+			if carve[row + x] != previous[row + x]:
+				blocks[Vector2i(x >> 3, z >> 3)] = true
 	for block: Vector2i in blocks:
 		var bounds := {"min_x": block.x * 8, "min_z": block.y * 8, "max_x": mini(block.x * 8 + 7, resolution - 1), "max_z": mini(block.y * 8 + 7, resolution - 1)}
 		for key in chunks_for_vertex_bounds(terrain, bounds):

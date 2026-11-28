@@ -418,7 +418,9 @@ func _physics_process(_delta: float) -&gt; void:
         </div>
         <p>The game can also change the ground: craters, a building's foundation, a dug trench. Make the edits,
           then call <code>commit_edits()</code> once. It rebuilds what they touched (ground, collision, grass and
-          trees, roads and rivers on it) and emits <code>terrain_changed(rect)</code>.</p>
+          trees, roads and rivers on it) and emits <code>terrain_changed(rect)</code>. The call itself is short: the
+          meshes are made on worker threads and appear a few frames later, while <code>get_height()</code> already
+          answers with the new ground.</p>
 <pre><code>func explode(at: Vector3) -&gt; void:
     runtime.raise_area(at, 4.0, -1.5)  # a crater: 4 m radius, 1.5 m deep in the middle
     runtime.paint_style(at, 3.0, runtime.find_ground_style(&amp;"Rock"))

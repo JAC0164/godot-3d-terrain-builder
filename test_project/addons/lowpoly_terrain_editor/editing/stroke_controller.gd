@@ -304,7 +304,7 @@ func _rebuild_after_ground_stroke(terrain: Node3D) -> void:
 	# length: new carve, and the chunks where it changed (also those rebuilt
 	# live with the old carve).
 	if local_rebuild and RiverMesher.any_river_near(terrain, _stroke_dirty_rect):
-		for key in builder.rebuild_river_carve(terrain):
+		for key in builder.rebuild_river_carve_near(terrain, _stroke_dirty_rect):
 			builder.defer_chunk(terrain, key, true, null, details)
 	# Roads / rivers are rebuilt only when the stroke overlaps one, so
 	# unrelated edits stay cheap on busy maps.

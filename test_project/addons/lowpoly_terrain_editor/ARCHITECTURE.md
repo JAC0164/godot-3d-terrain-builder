@@ -587,9 +587,18 @@ ui/
   measured to each segment of the centre line (Liang-Barsky against the
   edit's rectangle grown by the bank reach + one cell), not to the river's
   bounding box, which covers most of a 1 024 map: an edit away from the water
-  skips the ~105 ms carve. Checked by `test_project/tools/check_river_level.gd`,
-  `check_river_near.gd` (an edit called far never changes the carve) and
-  the smoke test.
+  skips the ~105 ms carve. An edit that is near only recomputes where the
+  carve can change (`rebuild_river_carve_near`): the edited vertices, plus
+  the stretches whose level or ground moved (`RiverMesher.changed_window`
+  compares the `river_lines` cached with the carve). The vertices there are
+  zeroed and redone by `carve_lines` and `WaterholeMesher.add_carve` on that
+  window, which give the same value as a whole-map pass (a max of every
+  segment / basin reaching the vertex). Waterholes do not depend on the
+  heights. Any change to the rivers themselves, or no cache yet, falls back
+  to the whole map. Checked by `test_project/tools/check_river_level.gd`,
+  `check_river_near.gd` (an edit called far never changes the carve),
+  `check_river_carve_near.gd` (the local carve equals the whole one, and
+  every changed chunk is returned) and the smoke test.
 
 - Textured ground (`materials/terrain_splat.gdshader`, top faces of the
   blended textured styles only; cliffs keep their own UVs). Each layer's mean
@@ -648,10 +657,27 @@ ui/
   far blocks) and emits `terrain_changed(rect)`. Roads and rivers are made
   again on worker threads (`_start_edit_roads`: cut by chunk with
   stream_ground, one mesh on a ground built whole) and put in place a few
-  frames later; `is_streaming_idle` is false meanwhile. `export_edits()` = the
-  rectangles of the grids that differ from the data at load (or after the
-  generated map), zstd-packed with a "LTE1" header; `import_edits()` puts
-  them back and commits. Checked by `check_runtime_edits.gd`.
+  frames later; `is_streaming_idle` is false meanwhile. The chunks too: with
+  stream_ground through the streaming queue, on a ground built whole by
+  `_start_edit_chunks` (one worker task per chunk: build_chunk_arrays +
+  pack_chunk on a thread_snapshot, the same arrays as rebuild_chunk) and
+  `_step_edit_chunks` (one chunk per frame: assemble_packed, details, its
+  collision shape). A chunk edited again while its task runs is marked
+  stale and made again from the new data. `commit_edits()` itself then takes
+  ~1-2 ms (was 44-89 ms for 2-4 chunks); the questions answer from the new
+  data at once, the collision follows a few frames later. `ground_threads`
+  off, or the editor stream: the chunks are made in the call, as before.
+  Checked by `check_edit_chunks_threaded.gd` (same meshes as the
+  main-thread builder, a second edit during the tasks is not lost).
+  `export_edits()` =
+  the heights and cell styles that differ from the data at load (or after
+  the generated map): for each 32 x 32 block that holds some, a bit mask of
+  the changed values, then those values (raw, current). zstd-packed with a
+  "LTE2" header, its size follows the edited area, not the distance between
+  edits (5 small holes far apart: about 1 KB, where one rectangle around
+  them took 100 KB). `import_edits()` checks every block and mask first,
+  puts the values back and commits; it still reads "LTE1" saves (one
+  rectangle per grid). Checked by `check_runtime_edits.gd`.
 - Navigation (`TerrainNavigation`): the terrain gives the NavigationServer3D
   its own source geometry instead of letting a region parse its nodes
   (grass, water, shadow casters): the top faces of the ground cells as

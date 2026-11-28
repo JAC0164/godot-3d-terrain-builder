@@ -176,3 +176,71 @@ Mesuré avec `tools/profile_game_api.gd` sur le même PC, avant et après.
 - **La limite est le GPU** (remplissage des pixels sur Mali). Baisser l'échelle de rendu à 0,75 aide plus que tout réglage du terrain.
 
 **Verdict téléphone :** pas de régression. La tendance est même meilleure qu'avant le plan, et le monde ouvert tient sans blocage. Le sol texturé (phases 1a et 4a) n'a pas été mesuré seul : ces deux scènes utilisent le sol non texturé.
+
+## Suite sur PC (2026-11-28)
+
+Les points restants, traités ou mesurés sur PC seulement (le téléphone attendra que le PC soit optimisé).
+
+### Trou sur une rivière : lit recalculé autour de l'endroit modifié
+
+- **Avant :** le lit des rivières et des mares était refait sur toute la carte : 60 ms pour les 2 rivières, 37 ms pour les 63 mares et 30 ms pour chercher ce qui avait changé, soit environ 100 ms sur 1 024 cases.
+- **Maintenant :** `TerrainBuilder.rebuild_river_carve_near` ne refait que les points qui peuvent changer :
+  - les points modifiés ;
+  - les tronçons de rivière dont le niveau d'eau a bougé (`RiverMesher.changed_window`). Le niveau ne fait que descendre depuis chaque bout, donc creuser peut abaisser un long tronçon.
+
+  Les mares ne dépendent pas des hauteurs, donc elles ne changent jamais avec un trou.
+- **Résultat identique au calcul complet,** vérifié par le nouveau `check_river_carve_near.gd` (dans `run_checks`) : 64 modifications sur des rivières et des mares, et chaque chunk modifié est bien rendu.
+
+| Monde ouvert 1 024 | Avant | Maintenant |
+|---|---|---|
+| Petite bosse sur la rivière | ~100 ms | **7 ms** (dont 3,5 ms pour relire le niveau de l'eau) |
+| Bosse, moyenne de 8 | ~115 ms | **9 ms** (au pire 15 ms) |
+| Creux, moyenne de 8 | ~115 ms | **23 ms** (au pire 68 ms) |
+| Trou profond de 8 m, moyenne de 8 | ~115 ms | **55 ms** (au pire 114 ms, quand le niveau baisse sur toute la rivière) |
+| Savane 192, moyenne | 10,7 ms | **2,1 ms** |
+
+Le même calcul sert dans l'éditeur, à la fin d'un coup de pinceau près d'une rivière.
+
+### Sauvegarde (`export_edits`) : seulement les points modifiés
+
+- **Nouveau format « LTE2 » :** pour chaque bloc de 32 × 32 qui contient une modification, un masque des points modifiés, puis leurs valeurs actuelles. Le tout est compressé en zstd.
+- **Les anciennes sauvegardes « LTE1 » se chargent toujours** (vérifié).
+
+| Cas | LTE1 (un rectangle) | LTE2 |
+|---|---|---|
+| Une zone modifiée (savane 128) | 7,5 Ko | **0,96 Ko** |
+| 5 petits trous éloignés (monde 256) | 100 Ko | **1,1 Ko** |
+
+### Sol texturé : +1 ms de GPU sur PC
+
+Mesure faite avec `audit_perf --no_details=1`, avec ou sans `--textured=1`. Les 3 styles les plus utilisés reçoivent des photos Poly Haven. Savane 192, 9 vues, 1 280 × 720, 3 passes de chaque.
+
+| Sol seul (sans végétation) | GPU par vue (médiane) |
+|---|---|
+| Couleurs | 2,1 – 2,2 ms |
+| Texturé | 3,0 – 3,4 ms |
+
+- **Draw calls et triangles identiques** (37 et 87 k) : l'écart vient seulement du shader du sol, qui lit les textures.
+- **Dans une vraie scène,** la végétation saute par défaut les sols texturés (« Skip Textured »). Le texturé dessine donc moins d'herbe, et le total GPU reste proche : environ 4,4 ms dans les deux cas.
+
+### Sol construit entier : chunks d'une modification sur des fils séparés
+
+- **Avant :** `commit_edits` maillait les chunks touchés sur le fil principal, environ 20 ms par chunk. Il prenait 44 – 89 ms pour 2 à 4 chunks, avec les réglages par défaut.
+- **Maintenant :**
+  - `_start_edit_chunks` lance une tâche par chunk sur un fil séparé : `build_chunk_arrays` puis `pack_chunk`, sur une copie des données, ce qui donne les mêmes tableaux que `rebuild_chunk`.
+  - `_step_edit_chunks` pose ensuite un chunk par image, avec sa végétation et sa forme de collision.
+  - Un chunk modifié de nouveau pendant sa tâche est refait avec les nouvelles données.
+  - Les questions (`get_height`, etc.) répondent tout de suite avec le nouveau sol. La collision suit quelques images plus tard, comme sur le monde ouvert.
+  - Avec `ground_threads` désactivé, ou dans l'éditeur, les chunks sont faits dans l'appel, comme avant.
+
+| Savane 192, réglages par défaut | Avant | Maintenant |
+|---|---|---|
+| `commit_edits`, trou sans route | 44 – 89 ms | **0,8 – 1,1 ms** |
+| `commit_edits`, trou sur une route | 50 – 89 ms | **2,1 – 2,2 ms** |
+| Pire image ensuite, sans route | 2,6 – 2,8 ms | 1,6 – 1,8 ms |
+| Pire image ensuite, avec route | 13 – 15 ms | 13 – 15 ms (l'arrivée des routes, inchangée) |
+
+**Contrôle :** le nouveau `check_edit_chunks_threaded.gd` (dans `run_checks`) vérifie trois choses :
+- 0 chunk sur 16 diffère du builder du fil principal, même après deux modifications coup sur coup ;
+- la collision suit ;
+- avec `ground_threads` désactivé, les maillages sont identiques.

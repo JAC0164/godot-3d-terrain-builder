@@ -161,8 +161,9 @@ signal terrain_changed(rect: Rect2)
 ## Work done per frame once loaded (ms): smaller than `frame_budget_ms`, the
 ## game is running.
 @export_range(0.5, 50.0, 0.5) var stream_budget_ms := 2.5
-## Compute the faces of the streamed chunks on worker threads. Off: on the
-## main thread, one chunk at a time (15 to 30 ms each on a laptop).
+## Compute the faces of the streamed chunks, and of the chunks an edit makes
+## again on a ground built whole (commit_edits), on worker threads. Off: on
+## the main thread, one chunk at a time (15 to 30 ms each on a laptop).
 @export var ground_threads := true
 ## Store the streamed ground's vertices compressed (16 bytes instead of 24:
 ## a third less video memory and vertex reading; positions within ~1 mm).
@@ -302,6 +303,12 @@ var _redo: Dictionary = {}
 var _rebuild: Dictionary = {}
 ## stream_ground: roads / rivers cut again after an edit ({job, keys}).
 var _edit_roads: Dictionary = {}
+## Ground built whole: chunks of an edit made again on worker threads
+## (_start_edit_chunks), chunk -> [task id, [packed arrays], snapshot], put
+## in place by _step_edit_chunks. _edit_stale: chunks edited again while
+## their task ran (made again from the new data when it ends).
+var _edit_chunks: Dictionary = {}
+var _edit_stale: Dictionary = {}
 
 ## The terrain data is packed in the scene file (core/terrain_storage.gd):
 ## decode it before anything reads it, editor and game alike.
@@ -612,7 +619,7 @@ func _rebuild_edited(t: Node3D, rect: Rect2) -> void:
 	# A river's level follows the ground along it: its bed may move far from
 	# the edit.
 	if RiverMesher.any_river_near(t, rect):
-		for key in _builder.rebuild_river_carve(t):
+		for key in _builder.rebuild_river_carve_near(t, rect):
 			if not keys.has(key):
 				keys.append(key)
 		if _ground_streaming:
@@ -630,6 +637,17 @@ func _rebuild_edited(t: Node3D, rect: Rect2) -> void:
 
 ## Ground built whole (or saved in the scene): the chunks at once.
 func _rebuild_whole_edits(t: Node3D, keys: Array[Vector2i], rect: Rect2, roads: bool) -> void:
+	if ground_threads and _builder.editor_stream(t) == null:
+		# The chunk meshes (~20 ms each on a laptop) on worker threads, put in
+		# place over the next frames with their details and collision
+		# (_step_edit_chunks); the questions answer from the new data at once.
+		_start_edit_chunks(t, keys)
+		_builder.rebuild_waterholes(t, rect)
+		if roads:
+			_start_edit_roads()
+		is_streaming_idle = false
+		set_process(true)
+		return
 	# Details streamed by this node: made again as it streams them.
 	var streamed_details := _streaming
 	var trunks := not streamed_details and detail_collision and DetailCollision.has_collision_layers(t)
@@ -661,6 +679,82 @@ func _rebuild_whole_edits(t: Node3D, keys: Array[Vector2i], rect: Rect2, roads: 
 		_start_edit_roads()
 		is_streaming_idle = false
 		set_process(true)
+
+## Starts a worker task per chunk of `keys` (a chunk whose task still runs is
+## marked stale: made again when it ends). Same arrays as rebuild_chunk()
+## (build_chunk_arrays + pack_chunk, then assemble_packed here).
+func _start_edit_chunks(t: Node3D, keys: Array) -> void:
+	TerrainMesher.prepare_threads(t)
+	var carve := _builder.get_river_carve(t)
+	var looks := TerrainMesher.chunk_looks(t)
+	for key: Vector2i in keys:
+		if _edit_chunks.has(key):
+			_edit_stale[key] = true
+			continue
+		var source := TerrainMesher.thread_snapshot(t)
+		var result: Array = [{}]
+		var task := WorkerThreadPool.add_task(func() -> void:
+			result[0] = TerrainMesher.pack_chunk(TerrainMesher.build_chunk_arrays(source, carve, key.x, key.y), looks))
+		_edit_chunks[key] = [task, result, source]
+
+## Puts in place the edited chunks whose task ended: one per frame (its
+## upload, details and collision shape are the heavy part), the stale ones
+## started again.
+func _step_edit_chunks() -> void:
+	for key: Vector2i in _edit_chunks.keys():
+		var entry: Array = _edit_chunks[key]
+		var task_id: int = entry[0]
+		if not WorkerThreadPool.is_task_completed(task_id):
+			continue
+		WorkerThreadPool.wait_for_task_completion(task_id)
+		var source: Node3D = entry[2]
+		source.free()
+		_edit_chunks.erase(key)
+		if _edit_stale.has(key):
+			_edit_stale.erase(key)
+			_start_edit_chunks(_terrain, [key])
+			continue
+		var result: Array = entry[1]
+		var packed: Dictionary = result[0]
+		_finish_edit_chunk(key, packed)
+		return
+
+func _finish_edit_chunk(c: Vector2i, packed: Dictionary) -> void:
+	if packed.is_empty():
+		return
+	var parts := TerrainMesher.assemble_packed(_terrain, packed)
+	var mesh: ArrayMesh = parts["mesh"]
+	var caster: Array = parts["caster"]
+	_builder.apply_chunk_mesh(_terrain, c.x, c.y, mesh, caster)
+	# Details streamed by this node: made again as it streams them.
+	if _streaming:
+		_keep_shading(c, parts.get("shading"))
+		var built_layers: int = _built.get(c, 0)
+		if built_layers != 0:
+			_redo[c] = built_layers
+		if _collided.has(c):
+			_collided[c] = -2
+	else:
+		_builder.apply_chunk_details(_terrain, c.x, c.y, parts["shading"])
+		if detail_collision and DetailCollision.has_collision_layers(_terrain):
+			_build_chunk_collision(c.x, c.y)
+	var body := _terrain.get_node_or_null(GROUND_COLLISION_NAME) as StaticBody3D
+	if body != null:
+		var faces: PackedVector3Array = parts["faces"]
+		_replace_ground_shape(body, c, faces)
+	elif _terrain.has_node(Meta.GENERATED_COLLISION_BODY_NAME):
+		_builder.rebuild_collision(_terrain, _saved_feature_faces(_terrain))
+
+## Waits for the edited chunks' tasks and frees their snapshots.
+func _drain_edit_chunks() -> void:
+	for key: Vector2i in _edit_chunks:
+		var entry: Array = _edit_chunks[key]
+		var task_id: int = entry[0]
+		WorkerThreadPool.wait_for_task_completion(task_id)
+		var source: Node3D = entry[2]
+		source.free()
+	_edit_chunks.clear()
+	_edit_stale.clear()
 
 ## stream_ground: the built chunks are made again on the worker threads and
 ## swapped in when ready (_finish_ground), the others will be built from the
@@ -914,11 +1008,14 @@ func _process(delta: float) -> void:
 		_run(_build_budget_ms())
 	elif _streaming:
 		_stream(delta)
-	if is_finished and not _ground_streaming and not _edit_roads.is_empty():
-		# Ground built whole: an edit's roads / rivers come from worker
-		# threads (_start_edit_roads); _stream only steps them when streamed.
-		_step_edit_roads()
-		if _edit_roads.is_empty() and not _streaming:
+	if is_finished and not _ground_streaming and (not _edit_roads.is_empty() or not _edit_chunks.is_empty()):
+		# Ground built whole: an edit's chunks and roads / rivers come from
+		# worker threads (_start_edit_chunks, _start_edit_roads).
+		if not _edit_chunks.is_empty():
+			_step_edit_chunks()
+		if not _edit_roads.is_empty():
+			_step_edit_roads()
+		if _edit_roads.is_empty() and _edit_chunks.is_empty() and not _streaming:
 			is_streaming_idle = true
 			set_process(false)
 
@@ -1180,7 +1277,7 @@ func _retarget(focus: Vector2) -> void:
 			if collided_mask != (built & _collision_layers):
 				_stream_queue.append([distance, c, 0])
 	_stream_queue.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
-	is_streaming_idle = _stream_queue.is_empty() and _stream_job.is_empty()
+	is_streaming_idle = _stream_queue.is_empty() and _stream_job.is_empty() and _edit_chunks.is_empty() and _edit_roads.is_empty()
 
 ## Every chunk of the grid, row by row.
 func _all_chunks() -> Array:
@@ -1734,6 +1831,7 @@ func _free_waterhole(index: int) -> void:
 ## Waits for the worker threads still computing chunk faces, and frees their
 ## snapshots.
 func _drain_ground_tasks() -> void:
+	_drain_edit_chunks()
 	for job in _feature_jobs:
 		FeatureMesher.wait_threads(job)
 	_feature_jobs.clear()

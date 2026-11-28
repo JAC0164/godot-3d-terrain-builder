@@ -16,8 +16,13 @@ enum Op { RAISE, FLATTEN }
 
 ## Most bytes import() unpacks (a 4097 x 4097 map edited everywhere is less).
 const MAX_UNPACKED := 256 * 1024 * 1024
-## First 4 bytes of export_edits() data ("LTE1"), then the unpacked size.
-const FORMAT := 0x3145544C
+## First 4 bytes of export_edits() data, then the unpacked size. "LTE2"
+## (written): the blocks of BLOCK x BLOCK values that changed. "LTE1" (still
+## read): one rectangle around every change.
+const FORMAT := 0x3245544C
+const FORMAT_RECT := 0x3145544C
+const BLOCK := 32
+const MASK_BYTES := BLOCK * BLOCK / 8
 
 ## Vertex heights inside the circle: RAISE adds `value` (m) times the brush
 ## falloff (whole at the centre, none at the edge), FLATTEN blends towards the
@@ -112,30 +117,37 @@ static func base_of(terrain: Node3D) -> Dictionary:
 	var styles: PackedInt32Array = terrain.get_meta(Meta.CELL_STYLES, PackedInt32Array())
 	return {"heights": heights.duplicate(), "cell_styles": styles.duplicate()}
 
-## What changed since `base` (base_of), small: the rectangle of heights and
-## the rectangle of cell styles that differ, zstd-packed. Empty when nothing
-## changed or the grid size changed.
+## What changed since `base` (base_of), small: the heights and cell styles
+## that differ (their current values, with a bit mask per BLOCK x BLOCK
+## block that holds some), zstd-packed.
+## Its size follows the area really edited, not how far apart the edits are.
+## Empty when nothing changed or the grid size changed.
 static func export_edits(terrain: Node3D, base: Dictionary) -> PackedByteArray:
 	if base.is_empty():
 		return PackedByteArray()
-	var current := base_of(terrain)
-	var common := {
-		"resolution": Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION),
-		"world_size": Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE),
-		# Same arrays on both sides (never changed by the edits).
-		"mask": terrain.get_meta(Meta.MASK, PackedFloat32Array()),
-		"cell_active": terrain.get_meta(Meta.CELL_ACTIVE, PackedByteArray()),
-	}
-	var before := common.duplicate()
-	before.merge(base)
-	var after := common.duplicate()
-	after.merge(current)
-	var pair := TerrainSnapshot.delta_pair(before, after)
-	if pair.is_empty() or not (pair[1].has("vertex_rect") or pair[1].has("cell_rect")):
+	var resolution := Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
+	var heights: PackedFloat32Array = terrain.get_meta(Meta.HEIGHTS, PackedFloat32Array())
+	var styles: PackedInt32Array = terrain.get_meta(Meta.CELL_STYLES, PackedInt32Array())
+	var base_heights: PackedFloat32Array = base.get("heights", PackedFloat32Array())
+	var base_styles: PackedInt32Array = base.get("cell_styles", PackedInt32Array())
+	if heights.size() != resolution * resolution or heights.size() != base_heights.size() or styles.size() != base_styles.size():
 		return PackedByteArray()
-	var delta := pair[1]
-	delta.erase("mask")
-	delta.erase("cell_active")
+	var height_changes := _pack_changes(heights.to_byte_array(), base_heights.to_byte_array(), resolution)
+	var cells := resolution - 1
+	var style_changes := {"blocks": PackedInt32Array(), "masks": PackedByteArray(), "values": PackedByteArray()}
+	if styles.size() == cells * cells:
+		style_changes = _pack_changes(styles.to_byte_array(), base_styles.to_byte_array(), cells)
+	var height_blocks: PackedInt32Array = height_changes["blocks"]
+	var style_blocks: PackedInt32Array = style_changes["blocks"]
+	if height_blocks.is_empty() and style_blocks.is_empty():
+		return PackedByteArray()
+	var delta := {
+		"resolution": resolution,
+		"world_size": Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE),
+		"block": BLOCK,
+		"heights": height_changes,
+		"cell_styles": style_changes,
+	}
 	var bytes := var_to_bytes(delta)
 	# The unpacked size first: zstd data needs it to be unpacked.
 	var header := PackedByteArray()
@@ -148,7 +160,7 @@ static func export_edits(terrain: Node3D, base: Dictionary) -> PackedByteArray:
 ## Returns the terrain-local rectangle it changed, or null when `data` is not
 ## edits of this terrain.
 static func import_edits(terrain: Node3D, data: PackedByteArray) -> Variant:
-	if data.size() <= 8 or data.decode_u32(0) != FORMAT:
+	if data.size() <= 8 or not data.decode_u32(0) in [FORMAT, FORMAT_RECT]:
 		return null
 	var size := data.decode_u32(4)
 	if size == 0 or size > MAX_UNPACKED:
@@ -159,6 +171,8 @@ static func import_edits(terrain: Node3D, data: PackedByteArray) -> Variant:
 	if not (value is Dictionary):
 		return null
 	var delta: Dictionary = value
+	if data.decode_u32(0) == FORMAT:
+		return _import_blocks(terrain, delta)
 	var resolution := Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
 	var world_size := Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
 	var saved_resolution: Variant = delta.get("resolution")
@@ -193,6 +207,164 @@ static func import_edits(terrain: Node3D, data: PackedByteArray) -> Variant:
 			delta.erase(key)
 	TerrainSnapshot.apply(terrain, delta)
 	return area
+
+## Puts an "LTE2" save (export_edits) back: checks every block first, then
+## writes them. Returns the terrain-local rectangle around them, or null.
+static func _import_blocks(terrain: Node3D, delta: Dictionary) -> Variant:
+	var resolution := Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
+	var world_size := Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
+	var saved_resolution: Variant = delta.get("resolution")
+	var saved_world_size: Variant = delta.get("world_size")
+	if not (saved_resolution is int) or saved_resolution != resolution or not (saved_world_size is float) or delta.get("block") != BLOCK:
+		return null
+	var saved_size: float = saved_world_size
+	if not is_equal_approx(saved_size, world_size):
+		return null
+	var height_value: Variant = delta.get("heights")
+	var style_value: Variant = delta.get("cell_styles")
+	var cells := resolution - 1
+	if not _valid_changes(height_value, resolution) or not _valid_changes(style_value, cells):
+		return null
+	var height_changes: Dictionary = height_value
+	var style_changes: Dictionary = style_value
+	var heights: PackedFloat32Array = terrain.get_meta(Meta.HEIGHTS, PackedFloat32Array())
+	var styles: PackedInt32Array = terrain.get_meta(Meta.CELL_STYLES, PackedInt32Array())
+	var height_blocks: PackedInt32Array = height_changes["blocks"]
+	var style_blocks: PackedInt32Array = style_changes["blocks"]
+	if heights.size() != resolution * resolution or (not style_blocks.is_empty() and styles.size() != cells * cells):
+		return null
+	var area := Rect2()
+	if not height_blocks.is_empty():
+		var grid := heights.to_byte_array()
+		_unpack_changes(grid, resolution, height_changes)
+		terrain.set_meta(Meta.HEIGHTS, grid.to_float32_array())
+		for i in range(0, height_blocks.size(), 2):
+			var local := vertex_rect_to_local(_block_rect(height_blocks[i], height_blocks[i + 1], resolution), resolution, world_size)
+			area = local if not area.has_area() else area.merge(local)
+	if not style_blocks.is_empty():
+		var grid := styles.to_byte_array()
+		_unpack_changes(grid, cells, style_changes)
+		terrain.set_meta(Meta.CELL_STYLES, grid.to_int32_array())
+		for i in range(0, style_blocks.size(), 2):
+			var rect := _block_rect(style_blocks[i], style_blocks[i + 1], cells)
+			var local := vertex_rect_to_local(Rect2i(rect.position, rect.size + Vector2i.ONE), resolution, world_size)
+			area = local if not area.has_area() else area.merge(local)
+	return area
+
+## Changed values of a width x width grid (4 bytes each): {blocks: bx, bz
+## pairs, masks: MASK_BYTES per block (bit z * BLOCK + x set where the value
+## changed, block-local), values: those values in that order, raw bytes}.
+static func _pack_changes(current: PackedByteArray, base: PackedByteArray, width: int) -> Dictionary:
+	var blocks := _changed_blocks(current, base, width)
+	var masks := PackedByteArray()
+	masks.resize(blocks.size() / 2 * MASK_BYTES)
+	masks.fill(0)
+	var values := PackedByteArray()
+	values.resize(blocks.size() / 2 * BLOCK * BLOCK * 4)
+	var count := 0
+	for i in range(0, blocks.size(), 2):
+		var rect := _block_rect(blocks[i], blocks[i + 1], width)
+		var mask_start := i / 2 * MASK_BYTES
+		for z in range(rect.position.y, rect.end.y):
+			for x in range(rect.position.x, rect.end.x):
+				var offset := (z * width + x) * 4
+				var value := current.decode_u32(offset)
+				if value == base.decode_u32(offset):
+					continue
+				var bit := (z - rect.position.y) * BLOCK + (x - rect.position.x)
+				masks[mask_start + (bit >> 3)] |= 1 << (bit & 7)
+				values.encode_u32(count * 4, value)
+				count += 1
+	values.resize(count * 4)
+	return {"blocks": blocks, "masks": masks, "values": values}
+
+## True if `changes` is a _pack_changes result that fits a width x width grid:
+## blocks inside it, one mask per block, bits only inside the (clipped)
+## block, one value per bit.
+static func _valid_changes(changes: Variant, width: int) -> bool:
+	if not (changes is Dictionary):
+		return false
+	var dictionary: Dictionary = changes
+	var blocks_value: Variant = dictionary.get("blocks")
+	var masks_value: Variant = dictionary.get("masks")
+	var values_value: Variant = dictionary.get("values")
+	if not (blocks_value is PackedInt32Array and masks_value is PackedByteArray and values_value is PackedByteArray):
+		return false
+	var blocks: PackedInt32Array = blocks_value
+	var masks: PackedByteArray = masks_value
+	var values: PackedByteArray = values_value
+	if _blocks_size(blocks, width) < 0 or masks.size() != blocks.size() / 2 * MASK_BYTES:
+		return false
+	var bits := 0
+	for i in range(0, blocks.size(), 2):
+		var rect := _block_rect(blocks[i], blocks[i + 1], width)
+		for bit in BLOCK * BLOCK:
+			if masks[i / 2 * MASK_BYTES + (bit >> 3)] & (1 << (bit & 7)) == 0:
+				continue
+			if bit % BLOCK >= rect.size.x or bit / BLOCK >= rect.size.y:
+				return false
+			bits += 1
+	return values.size() == bits * 4
+
+## Writes the values of `changes` (_valid_changes) into `grid` (width x width
+## values, 4 bytes each).
+static func _unpack_changes(grid: PackedByteArray, width: int, changes: Dictionary) -> void:
+	var blocks: PackedInt32Array = changes["blocks"]
+	var masks: PackedByteArray = changes["masks"]
+	var values: PackedByteArray = changes["values"]
+	var count := 0
+	for i in range(0, blocks.size(), 2):
+		var rect := _block_rect(blocks[i], blocks[i + 1], width)
+		for bit in BLOCK * BLOCK:
+			if masks[i / 2 * MASK_BYTES + (bit >> 3)] & (1 << (bit & 7)) == 0:
+				continue
+			var x := rect.position.x + bit % BLOCK
+			var z := rect.position.y + bit / BLOCK
+			grid.encode_u32((z * width + x) * 4, values.decode_u32(count * 4))
+			count += 1
+
+## Blocks (bx, bz pairs) of a width x width grid where `current` differs from
+## `base` (same size, 4 bytes per value). Rows are compared whole first, so
+## an unedited map costs one pass of slices.
+static func _changed_blocks(current: PackedByteArray, base: PackedByteArray, width: int) -> PackedInt32Array:
+	var result := PackedInt32Array()
+	var row_bytes := width * 4
+	var blocks_x := (width + BLOCK - 1) / BLOCK
+	var found: Dictionary = {}
+	for z in width:
+		var start := z * row_bytes
+		if current.slice(start, start + row_bytes) == base.slice(start, start + row_bytes):
+			continue
+		for bx in blocks_x:
+			var key := Vector2i(bx, z / BLOCK)
+			if found.has(key):
+				continue
+			var a := start + bx * BLOCK * 4
+			var b := start + mini((bx + 1) * BLOCK, width) * 4
+			if current.slice(a, b) != base.slice(a, b):
+				found[key] = true
+	for key: Vector2i in found:
+		result.append(key.x)
+		result.append(key.y)
+	return result
+
+## Grid rectangle of block (bx, bz) in a width x width grid, clipped.
+static func _block_rect(bx: int, bz: int, width: int) -> Rect2i:
+	var x0 := bx * BLOCK
+	var z0 := bz * BLOCK
+	return Rect2i(x0, z0, mini(x0 + BLOCK, width) - x0, mini(z0 + BLOCK, width) - z0)
+
+## How many values the blocks hold, or -1 if one is out of the grid.
+static func _blocks_size(blocks: PackedInt32Array, width: int) -> int:
+	if blocks.size() % 2 != 0:
+		return -1
+	var total := 0
+	for i in range(0, blocks.size(), 2):
+		if blocks[i] < 0 or blocks[i + 1] < 0 or blocks[i] * BLOCK >= width or blocks[i + 1] * BLOCK >= width:
+			return -1
+		var rect := _block_rect(blocks[i], blocks[i + 1], width)
+		total += rect.size.x * rect.size.y
+	return total
 
 ## Terrain-local X / Z rectangle of the cells around a vertex rectangle (the
 ## faces those vertices belong to).

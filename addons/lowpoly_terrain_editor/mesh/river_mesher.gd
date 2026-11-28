@@ -57,32 +57,62 @@ static func water_levels(heights: PackedFloat32Array, resolution: int, world_siz
 ## the ground is higher than the water level, the cut through it.
 static func compute_carve(terrain: Node3D) -> PackedFloat32Array:
 	var resolution: int = Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
-	var world_size: float = Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
 	var carve := PackedFloat32Array()
 	carve.resize(resolution * resolution)
 	carve.fill(0.0)
-
 	if resolution < 2:
 		return carve
-	var heights: PackedFloat32Array = terrain.get_meta(Meta.HEIGHTS)
-	var spacing := world_size / float(resolution - 1)
-	var half := world_size * 0.5
+	carve_lines(terrain, carve, river_lines(terrain), Rect2i(0, 0, resolution, resolution))
+	return carve
 
+## The carving rivers of the terrain, each with its water level
+## (water_levels): {points, levels, ground, width, depth}. Rivers with fewer
+## than 2 points or no depth carve nothing and are left out.
+static func river_lines(terrain: Node3D) -> Array[Dictionary]:
+	var result: Array[Dictionary] = []
+	var resolution: int = Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
+	var world_size: float = Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
+	if resolution < 2:
+		return result
+	var heights: PackedFloat32Array = terrain.get_meta(Meta.HEIGHTS)
 	for river_variant: Variant in terrain.get_meta(Meta.RIVERS, []):
 		var river: Dictionary = FeatureStyle.migrate(river_variant, FeatureStyle.RIVER)
 		var raw_points: Array = river.get("points", [])
 		if raw_points.size() < 2:
 			continue
-
 		var raw_width: float = river.get("width", Meta.DEFAULT_RIVER_WIDTH)
-		var width: float = maxf(raw_width, 0.01)
-		var radius: float = width * 0.62
-		var flat_radius: float = width * 0.5
 		var raw_depth: float = river.get("depth", Meta.DEFAULT_RIVER_DEPTH)
 		var depth: float = maxf(raw_depth, 0.0)
 		if depth <= 0.0:
 			continue
 		var line := water_levels(heights, resolution, world_size, raw_points)
+		line["width"] = maxf(raw_width, 0.01)
+		line["depth"] = depth
+		result.append(line)
+	return result
+
+## Writes the river carve of `lines` (river_lines) into `carve`, only for the
+## grid vertices in `window` (vertex x / z, end exclusive). The vertices there
+## must be 0 first. A vertex gets the same value as from a whole-map pass:
+## every segment that reaches it is applied (max of all of them).
+static func carve_lines(terrain: Node3D, carve: PackedFloat32Array, lines: Array[Dictionary], window: Rect2i) -> void:
+	var resolution: int = Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
+	var world_size: float = Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
+	if resolution < 2:
+		return
+	var heights: PackedFloat32Array = terrain.get_meta(Meta.HEIGHTS)
+	var spacing := world_size / float(resolution - 1)
+	var half := world_size * 0.5
+	var window_x0 := maxi(window.position.x, 0)
+	var window_z0 := maxi(window.position.y, 0)
+	var window_x1 := mini(window.end.x, resolution) - 1
+	var window_z1 := mini(window.end.y, resolution) - 1
+
+	for line in lines:
+		var width: float = line["width"]
+		var depth: float = line["depth"]
+		var radius: float = width * 0.62
+		var flat_radius: float = width * 0.5
 		var points: Array[Vector2] = line["points"]
 		var levels: PackedFloat32Array = line["levels"]
 		var ground: PackedFloat32Array = line["ground"]
@@ -95,10 +125,12 @@ static func compute_carve(terrain: Node3D) -> PackedFloat32Array:
 			# Higher ground than the water here: wider reach for the cut banks.
 			var excess := maxf(maxf(ground[segment_index] - level_a, ground[segment_index + 1] - level_b), 0.0)
 			var reach := minf(maxf(radius, flat_radius + excess / BANK_SLOPE + width * 0.5), flat_radius + MAX_BANK_REACH)
-			var min_x := clampi(int(floorf((minf(a.x, b.x) - reach + half) / spacing)), 0, resolution - 1)
-			var max_x := clampi(int(ceilf((maxf(a.x, b.x) + reach + half) / spacing)), 0, resolution - 1)
-			var min_z := clampi(int(floorf((minf(a.y, b.y) - reach + half) / spacing)), 0, resolution - 1)
-			var max_z := clampi(int(ceilf((maxf(a.y, b.y) + reach + half) / spacing)), 0, resolution - 1)
+			var min_x := maxi(int(floorf((minf(a.x, b.x) - reach + half) / spacing)), window_x0)
+			var max_x := mini(int(ceilf((maxf(a.x, b.x) + reach + half) / spacing)), window_x1)
+			var min_z := maxi(int(floorf((minf(a.y, b.y) - reach + half) / spacing)), window_z0)
+			var max_z := mini(int(ceilf((maxf(a.y, b.y) + reach + half) / spacing)), window_z1)
+			if min_x > max_x or min_z > max_z:
+				continue
 			var ab := b - a
 			var length_squared := ab.length_squared()
 			var inverse_length := 1.0 / length_squared if length_squared > 0.000001 else 0.0
@@ -121,7 +153,53 @@ static func compute_carve(terrain: Node3D) -> PackedFloat32Array:
 					var bed := lerpf(level_a, level_b, t) - depth * factor + BANK_SLOPE * maxf(distance - flat_radius, 0.0)
 					carve[index] = maxf(carve[index], maxf(depth * factor, heights[index] - bed))
 
-	return carve
+## Grid vertices (x / z, end exclusive) whose river carve may differ between
+## two states of the same rivers (river_lines before and after a height
+## edit): around every centre line point whose level or ground changed, the
+## two segments that touch it, out to the widest bank reach. Empty when
+## nothing changed; null when the rivers themselves differ (points, width,
+## depth: recompute the whole carve then).
+static func changed_window(terrain: Node3D, before: Array[Dictionary], after: Array[Dictionary]) -> Variant:
+	if before.size() != after.size():
+		return null
+	var resolution: int = Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
+	var world_size: float = Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
+	var spacing := world_size / maxf(float(resolution - 1), 1.0)
+	var half := world_size * 0.5
+	var window := Rect2i()
+	for river_index in after.size():
+		var old_line: Dictionary = before[river_index]
+		var new_line: Dictionary = after[river_index]
+		if old_line["points"] != new_line["points"] or old_line["width"] != new_line["width"] or old_line["depth"] != new_line["depth"]:
+			return null
+		var old_levels: PackedFloat32Array = old_line["levels"]
+		var new_levels: PackedFloat32Array = new_line["levels"]
+		var old_ground: PackedFloat32Array = old_line["ground"]
+		var new_ground: PackedFloat32Array = new_line["ground"]
+		if old_levels == new_levels and old_ground == new_ground:
+			continue
+		var points: Array[Vector2] = new_line["points"]
+		var width: float = new_line["width"]
+		var reach := width * 0.5 + MAX_BANK_REACH + spacing
+		var box := Rect2()
+		var found := false
+		for i in points.size():
+			if old_levels[i] == new_levels[i] and old_ground[i] == new_ground[i]:
+				continue
+			for j in range(maxi(i - 1, 0), mini(i + 2, points.size())):
+				if found:
+					box = box.expand(points[j])
+				else:
+					box = Rect2(points[j], Vector2.ZERO)
+					found = true
+		box = box.grow(reach)
+		var x0 := clampi(int(floorf((box.position.x + half) / spacing)), 0, resolution)
+		var z0 := clampi(int(floorf((box.position.y + half) / spacing)), 0, resolution)
+		var x1 := clampi(int(ceilf((box.end.x + half) / spacing)) + 1, 0, resolution)
+		var z1 := clampi(int(ceilf((box.end.y + half) / spacing)) + 1, 0, resolution)
+		var part := Rect2i(x0, z0, x1 - x0, z1 - z0)
+		window = part if window.has_area() == false else window.merge(part)
+	return window
 
 ## True if a river's channel or cut banks may reach `rect` (terrain-local
 ## X/Z): heights changed there can change that river's carve and level.

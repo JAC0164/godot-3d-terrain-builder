@@ -12,6 +12,8 @@ extends SceneTree
 ##   godot --path . --position -3000,-3000 --script res://tools/audit_perf.gd -- --map=savanna --tag=savanna
 ## Options: --map=savanna|island  --size=192 (cells per side)  --seed=7
 ##   --shadows=0  --grain=1 (world/looks/ground_detail.tres as Ground Material)
+##   --textured=1 (3 most used palette styles get photo textures; their
+##   details may stop matching, compare with --no_details=1)  --no_details=1
 ##   --mobile_water=1  --river=0 (no test river)  --draw_distance=70
 ##   --scale=0.5 (3D render scale, like a phone's lower resolution)
 ##   --distance_scale=0.6 (every detail layer's draw distance x 0.6)
@@ -42,6 +44,31 @@ var _report := {}
 
 func _ground(p: Vector2) -> float:
 	return WaterholeMesher.surface_height(_terrain.get_meta(Meta.HEIGHTS), PackedFloat32Array(), int(_terrain.get_meta(Meta.RESOLUTION)), float(_terrain.get_meta(Meta.WORLD_SIZE)), p)
+
+## --textured=1: the three most used styles of the map's palette get Poly
+## Haven photos (blended splat ground, as check_splat_reads).
+func _texture_ground() -> void:
+	# The map's style palette (a generated map's styles are not tied to the
+	# biome's), its three most used entries.
+	var count := {}
+	for style_id in _terrain.get_meta(Meta.CELL_STYLES) as PackedInt32Array:
+		count[style_id] = int(count.get(style_id, 0)) + 1
+	var ranked: Array = count.keys()
+	ranked.sort_custom(func(a: int, b: int) -> bool: return int(count[a]) > int(count[b]))
+	var palette: Array = (_terrain.get_meta(Meta.STYLE_PALETTE) as Array).duplicate(true)
+	var photos := ["dry_ground_rocks", "cracked_red_ground", "gravelly_sand"]
+	var done := 0
+	for style_id: int in ranked:
+		if done >= photos.size() or style_id < 0 or style_id >= palette.size():
+			continue
+		var ground: Dictionary = palette[style_id]
+		var image := Image.load_from_file(ProjectSettings.globalize_path("res://assets/textures/polyhaven/%s.jpg" % photos[done]))
+		image.generate_mipmaps()
+		ground["top_texture"] = ImageTexture.create_from_image(image)
+		ground["top_tile_size"] = 3.0
+		done += 1
+	_report["textured_styles"] = done
+	_terrain.set_meta(Meta.STYLE_PALETTE, palette)
 
 func _initialize() -> void:
 	for arg in OS.get_cmdline_user_args():
@@ -93,6 +120,15 @@ func _initialize() -> void:
 		var grained: Resource = (_terrain.get_meta(Meta.BIOME) as Resource).duplicate()
 		grained.set("ground_material", load("res://world/looks/ground_detail.tres"))
 		_terrain.set_meta(Meta.BIOME, grained)
+	if _args.get("no_details", "0") == "1":
+		var bare: Resource = (_terrain.get_meta(Meta.BIOME) as Resource).duplicate()
+		# A typed empty copy (set() with a plain [] is refused silently).
+		var layers: Array = (bare.get("detail_layers") as Array).duplicate()
+		layers.clear()
+		bare.set("detail_layers", layers)
+		_terrain.set_meta(Meta.BIOME, bare)
+	if _args.get("textured", "0") == "1":
+		_texture_ground()
 	var runtime := TerrainRuntime.new()
 	# Every detail at load (as the earlier measures; on by default since 2026-11-24).
 	runtime.stream_details = false

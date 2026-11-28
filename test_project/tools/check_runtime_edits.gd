@@ -21,6 +21,8 @@ const MapRecipe = preload(ADDON + "generation/map_recipe.gd")
 const TerrainBuilder = preload(ADDON + "mesh/terrain_builder.gd")
 const RiverMesher = preload(ADDON + "mesh/river_mesher.gd")
 const FeatureEraser = preload(ADDON + "editing/feature_eraser.gd")
+const TerrainEdits = preload(ADDON + "runtime/terrain_edits.gd")
+const TerrainSnapshot = preload(ADDON + "core/terrain_snapshot.gd")
 const RECIPE := ADDON + "generation/presets/senegal_savanna_map.tres"
 
 var _failures := 0
@@ -261,6 +263,30 @@ func _same_data(a: Node3D, b: Node3D) -> bool:
 	var sb: PackedInt32Array = b.get_meta(Meta.CELL_STYLES)
 	return ha == hb and sa == sb
 
+## The edits of `t` since `base` in the first save format ("LTE1": the
+## rectangle around every change, TerrainSnapshot.delta_pair), as written
+## before the block format.
+func _old_format(t: Node3D, base: Dictionary) -> PackedByteArray:
+	var common := {
+		"resolution": t.get_meta(Meta.RESOLUTION),
+		"world_size": t.get_meta(Meta.WORLD_SIZE),
+		"mask": t.get_meta(Meta.MASK, PackedFloat32Array()),
+		"cell_active": t.get_meta(Meta.CELL_ACTIVE, PackedByteArray()),
+	}
+	var before := common.duplicate()
+	before.merge(base)
+	var after := common.duplicate()
+	after.merge(TerrainEdits.base_of(t))
+	var delta: Dictionary = TerrainSnapshot.delta_pair(before, after)[1]
+	delta.erase("mask")
+	delta.erase("cell_active")
+	var bytes := var_to_bytes(delta)
+	var header := PackedByteArray()
+	header.resize(8)
+	header.encode_u32(0, TerrainEdits.FORMAT_RECT)
+	header.encode_u32(4, bytes.size())
+	return header + bytes.compress(FileAccess.COMPRESSION_ZSTD)
+
 func _run() -> void:
 	# Built whole.
 	var whole := _world("Whole", 128, false)
@@ -276,7 +302,14 @@ func _run() -> void:
 	check("import_edits on a fresh load: same heights and styles, same ground", imported and _same_data(whole_t, fresh_t) and absf(fresh.get_height(p) - whole.get_height(p)) < 0.0001)
 	var again := fresh.export_edits()
 	check("export after import: same edits (%d bytes)" % again.size(), again.size() > 0 and again.size() <= data.size() + 64)
-	for world_name: String in ["Whole", "Fresh"]:
+	# A save in the older format (one rectangle, "LTE1") still loads.
+	var old_data := _old_format(whole_t, whole._edit_base)
+	var older := _world("Older", 128, false)
+	await _idle(older)
+	var old_imported := older.import_edits(old_data)
+	await _idle(older)
+	check("import_edits reads an LTE1 save (%d bytes): same heights and styles" % old_data.size(), old_imported and _same_data(whole_t, older.get_parent() as Node3D))
+	for world_name: String in ["Whole", "Fresh", "Older"]:
 		var world := root.get_node(world_name)
 		root.remove_child(world)
 		world.free()
@@ -284,6 +317,17 @@ func _run() -> void:
 	# Streamed ground.
 	var streamed := _world("Streamed", 256, true)
 	await _edits("streamed", streamed)
+	# Small edits far apart: the save follows the edited area, not the box
+	# around all of them (an LTE1 save of the same edits for comparison).
+	var streamed_t := streamed.get_parent() as Node3D
+	var half: float = float(streamed_t.get_meta(Meta.WORLD_SIZE)) * 0.4
+	for corner: Vector3 in [Vector3(-half, 0, -half), Vector3(half, 0, -half), Vector3(-half, 0, half), Vector3(half, 0, half), Vector3(0, 0, half)]:
+		streamed.raise_area(corner, 2.0, -1.0)
+	streamed.commit_edits()
+	await _idle(streamed)
+	var scattered := streamed.export_edits()
+	var scattered_old := _old_format(streamed_t, streamed._edit_base)
+	check("scattered edits: export_edits %d bytes (one-rectangle format: %d)" % [scattered.size(), scattered_old.size()], scattered.size() > 0 and scattered.size() * 3 < scattered_old.size())
 
 	print("RESULT: %s" % ("PASS" if _failures == 0 else "FAIL (%d)" % _failures))
 	quit(1 if _failures > 0 else 0)
