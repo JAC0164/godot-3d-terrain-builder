@@ -264,6 +264,9 @@
             materials (toon, unshaded, palette, retro...). Road Color / Road Material and Water Color / Water
             Material give the roads and rivers their look; <em>Customise Road</em> and <em>Customise Water</em>
             (Roads, Rivers &amp; Waterholes) put an editable copy of the built-in one there to start from.
+            River water flows: its ripples follow each river downstream, faster mid-river (Flow Speed),
+            it is lighter and clearer where shallow, darker where deep, and foams along the banks
+            (shader settings <code>deep_water_depth</code> and <code>foam_width</code> in that copy).
             Environment (sky, fog, light) is applied in game when the scene has no WorldEnvironment of its own.</li>
           <li>The colours and baked shading stay in the vertex colours: use <em>Vertex Color &gt; Use as Albedo</em>
             + <em>Is sRGB</em> on a StandardMaterial3D, or read <code>COLOR</code> in a shader (convert it from sRGB).</li>
@@ -411,6 +414,7 @@ func _physics_process(_delta: float) -&gt; void:
               <tr><td><code>get_ground_style_name(pos)</code></td><td>Name of the biome ground style there (<code>&amp;"Grass"</code>...), <code>&amp;""</code> without ground or for a Custom style. <code>get_ground_style(pos)</code> gives its id.</td></tr>
               <tr><td><code>is_on_terrain(pos)</code></td><td>True when there is ground under <code>pos</code>.</td></tr>
               <tr><td><code>get_height_range()</code></td><td>Lowest and highest ground, as a <code>Vector2</code>.</td></tr>
+              <tr><td><code>get_water_level(pos)</code></td><td>Height of the river water surface over <code>pos</code>, <code>NAN</code> where there is no water. The camera or the player is under water when <code>pos.y &lt; get_water_level(pos)</code>; the depth there is <code>get_water_level(pos) - get_height(pos)</code>.</td></tr>
               <tr><td><code>get_intersection(from, dir)</code></td><td>Where a ray first goes down through the ground (mouse picking, artillery), <code>Vector3(NAN, NAN, NAN)</code> when it misses.</td></tr>
               <tr><td><code>get_query()</code></td><td>A <code>LowpolyTerrainQuery</code> with the same questions, to use from a worker thread (AI, spawning). It is a copy: ask for a new one after the ground changes.</td></tr>
             </tbody>

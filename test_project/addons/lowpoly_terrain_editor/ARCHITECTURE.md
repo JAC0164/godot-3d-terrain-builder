@@ -100,7 +100,8 @@ materials/
   terrain_splat.gdshader  blended textured ground styles (splat weights in
                           CUSTOM0 / CUSTOM1, mean colours far away, steep
                           facets projected on a vertical plane)
-  river_water.gdshader    water shader (screen-space refraction)
+  river_water.gdshader    water shader (screen-space refraction; plugin rivers:
+                          flowing ripples + depth look, after Waterways)
   river_water_mobile.gdshader  same without refraction ("Mobile Water"; phones always, MaterialFactory.phone_water)
   detail_wind.gdshader    detail material + wind sway (shrub / tree profiles, back faces culled)
   detail_wind_two_sided.gdshader  same for grass, drawn from both sides
@@ -377,7 +378,11 @@ ui/
   ordinary rivers, so the usual carve applies) and `track_network` (waterholes
   first, then tracks joining `track_count` map exits and the
   `track_network_stops` most spread out waterholes as a minimum spanning
-  tree). Paths: AStarGrid2D on ~256 x 256 nodes (`MapPaths.step_for`), node
+  tree; without the network, edge-to-edge sine tracks: one running more than
+  (river width + track width + 3) x 2.5 cells along a river's corridor is
+  drawn again, up to 8 times from its own seeded generator, so a track
+  fords a river instead of following its bed; maps where no track meets a
+  river are unchanged). Paths: AStarGrid2D on ~256 x 256 nodes (`MapPaths.step_for`), node
   weights from height (rivers) or slope + plateaus + rivers + waterholes
   (tracks), a large noise and a fixed per-node jitter (else paths follow the
   grid's axes), then Chaikin smoothing, sine meanders (`MapPaths.wobble`)
@@ -574,6 +579,29 @@ ui/
   added to a body in the tree rebuilds the whole body each time.
 - The river carve is derived data: `TerrainBuilder.get_river_carve()` caches it
   per terrain and passes it to the samplers and meshers.
+- River water look (after Waterways by Kasper Arnklit Frandsen, MIT): the
+  water top cells carry UV2 = (water surface - bed height in m, 1) and a
+  current per corner, `flows` (`RiverMesher._corner_levels`: downstream
+  along the nearest centre segment, the way its level drops, a level
+  stretch taking the way of the nearest dropping one, `_downhill_signs`;
+  strength 1 - (distance / half width)^2, at least 0.15, x 0.6..1 with the
+  drop; skirts 0). `FeatureMesher` packs both (`piece_arrays()[4]`, `[5]`)
+  and `MeshUtils.add_surface` / `add_packed_surface` set `ARRAY_TEX_UV2`
+  and CUSTOM0 (RG float). The surface itself is flat across the river (the
+  water level of the nearest centre point). Shaders, for meshes with
+  UV2.y = 1: the ripple texture slides with the current (flow-map
+  scrolling, two phases half a cycle apart, two scales; mid-river speed in
+  m/s = Flow Speed x 30), colour from light to dark and clarity from the
+  water the eye looks through (depth texture, `deep_water_depth` 3 m), the
+  bed (screen texture, bent by the ripples unless that picks something in
+  front) shown through the shallows, a soft contact with the banks (alpha
+  over the first 0.15 m), broken foam where the depth is under
+  `foam_width` (0.35 m), specular 0.25. `river_water_mobile.gdshader`
+  (phones, no screen copy or depth texture): colour and alpha from the
+  UV2 depth, one ripple scale. UV2.y = 0 (other meshes) keeps the old
+  look. Flow Direction is no longer used by the plugin's rivers. Checked
+  by `check_river_flow.gd`; look at it with `tools/render_fleuve.gd`
+  (`--mobile=1` for the phone water).
 - Rivers never climb: `RiverMesher.water_levels()` resamples a river's
   centre line and gives each point a water level = max(running minimum of
   the ground from the start, from the end). On ground that only goes down it
@@ -653,6 +681,19 @@ ui/
   cells. `get_query()` hands a copy to a worker thread; the runtime's own
   copy is dropped by `commit_edits()` / `refresh_query()`. Checked by
   `check_query_api.gd`.
+- `get_water_level(pos)` (runtime and query): global Y of the river water
+  surface over `pos`, NAN where there is none (waterholes have no water).
+  The query copies the rivers and, on the first call, indexes them as
+  `RiverMesher.water_begin()` sees them (segments by blocks of 8 cells):
+  a cell has water when its centre is within width / 2 + 0.7 cell of the
+  drawn line; each corner is the ground, never above the level of the
+  nearest centre point of `RiverMesher.water_levels()` (the same segment
+  boxes as `_corner_levels`), minus the surface drop of the first river,
+  plus the feature offset; the same two triangles per cell. So under water
+  is `pos.y < get_water_level(pos)`. Savanna 256 cells with a 16 m river:
+  7 ms the first call, ~25 us per call. Checked by `check_water_level.gd`
+  (every water triangle, every cell); `bench/explore.gd --fleuve` turns the
+  view blue under the water.
 - Edits in game (`TerrainEdits`, pure data like `Brush`): set_height /
   raise_area / flatten_area / paint_style change the data and grow a
   pending rectangle; `commit_edits()` rebuilds what it touched (chunks,

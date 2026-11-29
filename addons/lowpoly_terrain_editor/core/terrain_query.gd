@@ -2,7 +2,7 @@
 class_name LowpolyTerrainQuery
 extends RefCounted
 ## Questions about the ground of a Lowpoly terrain: height, facet normal,
-## ground style, ray hit, without physics. Answers match the drawn triangles
+## ground style, ray hit, river water level, without physics. Answers match the drawn triangles
 ## exactly (each cell split along its (0,0)-(1,1) diagonal, river beds
 ## carved). Positions are global.
 ##
@@ -16,6 +16,12 @@ extends RefCounted
 ## The terrain may be moved, turned around Y and scaled; not tilted.
 
 const Meta = preload("terrain_meta.gd")
+const GridMath = preload("grid_math.gd")
+const TerrainSampler = preload("terrain_sampler.gd")
+const FeatureStyle = preload("../styles/feature_style.gd")
+const RiverMesher = preload("../mesh/river_mesher.gd")
+## Side (cells) of the blocks that index the river segments.
+const WATER_BLOCK := 8
 
 var _resolution := 0
 var _world_size := 0.0
@@ -39,6 +45,16 @@ var _local_range := Vector2.ZERO
 ## _local_range is found on the first get_height_range() (a pass over every
 ## vertex: not paid by games that never ask).
 var _range_ready := false
+## The rivers (copied) and what get_water_level() needs, made on its first
+## call: per river {raw, inclusion, points, levels, reach}, the segments by
+## block (Vector2i -> PackedInt32Array of river, segment pairs, in order).
+var _rivers: Array = []
+var _feature_offset := 0.0
+var _water_ready := false
+var _water_lines: Array[Dictionary] = []
+var _water_drop := 0.0
+var _cell_buckets: Dictionary = {}
+var _level_buckets: Dictionary = {}
 
 ## A query over `terrain`'s current data. `carve`: the river / waterhole
 ## carve (TerrainBuilder.get_river_carve), empty = none.
@@ -67,6 +83,9 @@ static func from_terrain(terrain: Node3D, carve: PackedFloat32Array = PackedFloa
 			var entry: Dictionary = style
 			name = str(entry.get("biome_style", ""))
 		query._style_names.append(StringName(name))
+	var rivers: Array = terrain.get_meta(Meta.RIVERS, [])
+	query._rivers = rivers.duplicate(true)
+	query._feature_offset = Meta.get_float(terrain, Meta.FEATURE_Y_OFFSET, 0.0)
 	query.set_transform(terrain.global_transform if terrain.is_inside_tree() else terrain.transform)
 	return query
 
@@ -152,6 +171,138 @@ func _find_range() -> void:
 		low = minf(low, h)
 		high = maxf(high, h)
 	_local_range = Vector2(low + _top_offset, high + _top_offset)
+
+## Global Y of the river water surface over `global_position` (its X / Z),
+## NAN where there is no river water. The same surface as the drawn water
+## (same cells, levels and triangles), so `global_position.y <
+## get_water_level(global_position)` means under water, and the water depth
+## there is get_water_level() - get_height(). The first call indexes the
+## rivers (about 7 ms on a 256 map); then each call takes about 25 µs.
+func get_water_level(global_position: Vector3) -> float:
+	if not _water_ready:
+		_build_water()
+	if _water_lines.is_empty():
+		return NAN
+	var local := _inverse * global_position
+	var cell := _cell(local.x, local.z)
+	if cell < 0:
+		return NAN
+	var x0 := cell % (_resolution - 1)
+	var z0 := cell / (_resolution - 1)
+	var centre := Vector2((float(x0) + 0.5) * _spacing - _half, (float(z0) + 0.5) * _spacing - _half)
+	if not _is_water_cell(centre):
+		return NAN
+	var tx := clampf((local.x + _half) / _spacing - float(x0), 0.0, 1.0)
+	var tz := clampf((local.z + _half) / _spacing - float(z0), 0.0, 1.0)
+	var h00 := _water_corner(x0, z0)
+	var h11 := _water_corner(x0 + 1, z0 + 1)
+	var h := 0.0
+	if tx >= tz:
+		var h10 := _water_corner(x0 + 1, z0)
+		h = h00 + tx * (h10 - h00) + tz * (h11 - h10)
+	else:
+		var h01 := _water_corner(x0, z0 + 1)
+		h = h00 + tz * (h01 - h00) + tx * (h11 - h01)
+	return (_transform * Vector3(local.x, h, local.z)).y
+
+## Indexes the rivers for get_water_level(), as RiverMesher.water_begin()
+## sees them: water cells within width / 2 + 0.7 cell of the drawn line,
+## levels from RiverMesher.water_levels() (the line resampled every cell).
+func _build_water() -> void:
+	_water_ready = true
+	if _resolution < 2 or _heights.size() != _resolution * _resolution:
+		return
+	var first := true
+	for river_variant: Variant in _rivers:
+		var river: Dictionary = FeatureStyle.migrate(river_variant, FeatureStyle.RIVER)
+		var raw_points: Array = river.get("points", [])
+		if raw_points.size() < 2:
+			continue
+		if first:
+			# The water surface of a river group is styled after its first
+			# river (RiverMesher.water_begin).
+			_water_drop = river.get("surface_drop", Meta.DEFAULT_RIVER_SURFACE_DROP)
+			first = false
+		var raw_width: float = river.get("width", Meta.DEFAULT_RIVER_WIDTH)
+		var width := maxf(raw_width, 0.01)
+		var line := RiverMesher.water_levels(_heights, _resolution, _world_size, raw_points)
+		var inclusion := width * 0.5 + _spacing * 0.70
+		var reach := width * 0.5 + _spacing * 1.5
+		var entry := {"raw": GridMath.dedupe_points(raw_points), "inclusion": inclusion,
+			"points": line["points"], "levels": line["levels"], "reach": reach}
+		var index := _water_lines.size()
+		_water_lines.append(entry)
+		var raw: Array[Vector2] = entry["raw"]
+		for s in range(raw.size() - 1):
+			_add_to_blocks(_cell_buckets, raw[s], raw[s + 1], inclusion, index, s)
+		var points: Array[Vector2] = entry["points"]
+		for s in range(points.size() - 1):
+			_add_to_blocks(_level_buckets, points[s], points[s + 1], reach, index, s)
+
+func _add_to_blocks(buckets: Dictionary, a: Vector2, b: Vector2, margin: float, river: int, segment: int) -> void:
+	var block := _spacing * float(WATER_BLOCK)
+	var x0 := floori((minf(a.x, b.x) - margin - _spacing + _half) / block)
+	var x1 := floori((maxf(a.x, b.x) + margin + _spacing + _half) / block)
+	var z0 := floori((minf(a.y, b.y) - margin - _spacing + _half) / block)
+	var z1 := floori((maxf(a.y, b.y) + margin + _spacing + _half) / block)
+	for bz in range(z0, z1 + 1):
+		for bx in range(x0, x1 + 1):
+			var key := Vector2i(bx, bz)
+			var list: PackedInt32Array = buckets.get(key, PackedInt32Array())
+			list.append(river)
+			list.append(segment)
+			buckets[key] = list
+
+func _block_of(p: Vector2) -> Vector2i:
+	var block := _spacing * float(WATER_BLOCK)
+	return Vector2i(floori((p.x + _half) / block), floori((p.y + _half) / block))
+
+## A water cell: its centre within a river's inclusion radius of its line.
+func _is_water_cell(centre: Vector2) -> bool:
+	var list: PackedInt32Array = _cell_buckets.get(_block_of(centre), PackedInt32Array())
+	for k in range(0, list.size(), 2):
+		var entry := _water_lines[list[k]]
+		var raw: Array[Vector2] = entry["raw"]
+		var s := list[k + 1]
+		var inclusion: float = entry["inclusion"]
+		if GridMath.distance_to_segment(centre, raw[s], raw[s + 1]) <= inclusion:
+			return true
+	return false
+
+## Water surface (terrain-local Y) at grid corner (x, z): the ground, never
+## above the level of the nearest river centre (RiverMesher._corner_levels:
+## a segment counts for the corners of its box grown by its reach), minus
+## the surface drop, plus the feature offset.
+func _water_corner(x: int, z: int) -> float:
+	var point := Vector2(float(x) * _spacing - _half, float(z) * _spacing - _half)
+	var level := TerrainSampler.uncarved_height_in(_heights, _resolution, _world_size, point)
+	var best := INF
+	var best_level := 0.0
+	var list: PackedInt32Array = _level_buckets.get(_block_of(point), PackedInt32Array())
+	for k in range(0, list.size(), 2):
+		var entry := _water_lines[list[k]]
+		var points: Array[Vector2] = entry["points"]
+		var levels: PackedFloat32Array = entry["levels"]
+		var reach: float = entry["reach"]
+		var s := list[k + 1]
+		var a := points[s]
+		var ab := points[s + 1] - a
+		var min_x := clampi(int(floorf((minf(a.x, a.x + ab.x) - reach + _half) / _spacing)), 0, _resolution - 1)
+		var max_x := clampi(int(ceilf((maxf(a.x, a.x + ab.x) + reach + _half) / _spacing)), 0, _resolution - 1)
+		var min_z := clampi(int(floorf((minf(a.y, a.y + ab.y) - reach + _half) / _spacing)), 0, _resolution - 1)
+		var max_z := clampi(int(ceilf((maxf(a.y, a.y + ab.y) + reach + _half) / _spacing)), 0, _resolution - 1)
+		if x < min_x or x > max_x or z < min_z or z > max_z:
+			continue
+		var length_squared := ab.length_squared()
+		var inverse_length := 1.0 / length_squared if length_squared > 0.000001 else 0.0
+		var t := clampf((point - a).dot(ab) * inverse_length, 0.0, 1.0)
+		var distance := point.distance_to(a + ab * t)
+		if distance < best:
+			best = distance
+			best_level = lerpf(levels[s], levels[s + 1], t)
+	if best < INF:
+		level = minf(level, best_level)
+	return level - _water_drop + _feature_offset
 
 ## First point where the ray from `from` along `direction` goes down through
 ## the ground, within `max_distance` m; Vector3(NAN, NAN, NAN) when it does

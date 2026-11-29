@@ -248,7 +248,7 @@ static func _features(g: Generation) -> void:
 		holes = _add_waterholes(g.terrain, g.recipe, rng, g.active, g.obstacle, vertex_heights, g.n, g.cell_size)
 		tracks = _add_track_network(g, rng)
 	else:
-		tracks = _add_tracks(g.terrain, g.recipe, rng, g.active, g.n, g.cell_size)
+		tracks = _add_tracks(g.terrain, g.recipe, rng, g.active, g.n, g.cell_size, g.river_lines, g.map_seed)
 		holes = _add_waterholes(g.terrain, g.recipe, rng, g.active, g.obstacle, vertex_heights, g.n, g.cell_size)
 	g.stats = {
 		"rivers": rivers,
@@ -789,35 +789,108 @@ static func _field(map_seed: int, salt: int, scale: float, n: int) -> PackedByte
 	return image.get_data()
 
 ## Winding tracks crossing the map (split where they leave the ground).
-static func _add_tracks(terrain: Node3D, recipe: MapRecipe, rng: RandomNumberGenerator, active: PackedByteArray, n: int, cell_size: float) -> int:
+static func _add_tracks(terrain: Node3D, recipe: MapRecipe, rng: RandomNumberGenerator, active: PackedByteArray, n: int, cell_size: float,
+		river_lines: Array = [], map_seed: int = 0) -> int:
 	terrain.set_meta(Meta.ROAD_WIDTH, float(recipe.track_width) * cell_size)
 	var half := float(n) * 0.5
+	var wet := _river_corridor(river_lines, n, float(recipe.river_width) * 0.5 + float(recipe.track_width) * 0.5 + 1.5)
+	# A track may cross a river (a ford) but not run along it: more than
+	# this many cells in a row in a river's corridor is drawn again.
+	var longest_wet := (float(recipe.river_width) + float(recipe.track_width) + 3.0) * 2.5
 	var committed := 0
 	for k in range(int(recipe.track_count)):
-		var angle := rng.randf() * TAU
-		var start := Vector2(half, half) + Vector2(cos(angle), sin(angle)) * float(n) * 0.6
-		var end_angle := angle + PI + rng.randf_range(-0.7, 0.7)
-		var finish := Vector2(half, half) + Vector2(cos(end_angle), sin(end_angle)) * float(n) * 0.6
-		var direction := finish - start
-		var normal := Vector2(-direction.y, direction.x).normalized()
-		var amplitude := float(recipe.track_meander) * float(n) * 0.12
-		var frequency := rng.randf_range(0.8, 1.8)
-		var phase := rng.randf() * TAU
-		var steps := maxi(int(direction.length() / 2.0), 8)
+		# The first draw comes from `rng`, as always (same maps when no river
+		# is in the way); redraws from a generator of their own.
+		var shape := _track_shape(rng, n, float(recipe.track_meander))
+		if not wet.is_empty():
+			var redraw := RandomNumberGenerator.new()
+			redraw.seed = hash(map_seed * 7919 + 31 + k * 104729)
+			var best_run := _wet_run(_track_points(shape, n), wet, n)
+			var tries := 0
+			while best_run > longest_wet and tries < 8:
+				tries += 1
+				var other := _track_shape(redraw, n, float(recipe.track_meander))
+				var run := _wet_run(_track_points(other, n), wet, n)
+				if run < best_run:
+					best_run = run
+					shape = other
 		var run: Array[Vector2] = []
-		for s in range(steps + 1):
-			var t := float(s) / float(steps)
-			var p := start + direction * t + normal * (sin(t * TAU * frequency + phase) * amplitude + sin(t * TAU * frequency * 2.7 + phase * 1.3) * amplitude * 0.25)
+		var points := _track_points(shape, n)
+		for s in points.size():
+			var p: Vector2 = points[s]
 			var cx := int(floorf(p.x))
 			var cz := int(floorf(p.y))
 			var inside := cx >= 1 and cz >= 1 and cx < n - 1 and cz < n - 1 and active[cz * n + cx] != 0
 			if inside:
 				run.append((p - Vector2(half, half)) * cell_size)
-			if not inside or s == steps:
+			if not inside or s == points.size() - 1:
 				if run.size() >= 4 and FeatureStyle.commit(terrain, FeatureStyle.ROAD, run):
 					committed += 1
 				run = []
 	return committed
+
+## One edge-to-edge track drawn from `rng`: [start, finish, amplitude,
+## frequency, phase] (cells), the same draws in the same order as before.
+static func _track_shape(rng: RandomNumberGenerator, n: int, meander: float) -> Array:
+	var half := float(n) * 0.5
+	var angle := rng.randf() * TAU
+	var start := Vector2(half, half) + Vector2(cos(angle), sin(angle)) * float(n) * 0.6
+	var end_angle := angle + PI + rng.randf_range(-0.7, 0.7)
+	var finish := Vector2(half, half) + Vector2(cos(end_angle), sin(end_angle)) * float(n) * 0.6
+	var amplitude := meander * float(n) * 0.12
+	var frequency := rng.randf_range(0.8, 1.8)
+	var phase := rng.randf() * TAU
+	return [start, finish, amplitude, frequency, phase]
+
+## The points of a _track_shape() (cells, about 2 apart).
+static func _track_points(shape: Array, n: int) -> Array[Vector2]:
+	var start: Vector2 = shape[0]
+	var finish: Vector2 = shape[1]
+	var amplitude: float = shape[2]
+	var frequency: float = shape[3]
+	var phase: float = shape[4]
+	var direction := finish - start
+	var normal := Vector2(-direction.y, direction.x).normalized()
+	var steps := maxi(int(direction.length() / 2.0), 8)
+	var points: Array[Vector2] = []
+	for s in range(steps + 1):
+		var t := float(s) / float(steps)
+		points.append(start + direction * t + normal * (sin(t * TAU * frequency + phase) * amplitude + sin(t * TAU * frequency * 2.7 + phase * 1.3) * amplitude * 0.25))
+	return points
+
+## Cells within `radius` (cells) of a river centre line (the planned river
+## lines, in cells): 1, others 0. Empty without rivers.
+static func _river_corridor(river_lines: Array, n: int, radius: float) -> PackedByteArray:
+	var wet := PackedByteArray()
+	if river_lines.is_empty():
+		return wet
+	wet.resize(n * n)
+	var reach := ceili(radius)
+	for line: PackedVector2Array in river_lines:
+		for p in line:
+			var cx := int(floorf(p.x))
+			var cz := int(floorf(p.y))
+			for z in range(maxi(cz - reach, 0), mini(cz + reach + 1, n)):
+				for x in range(maxi(cx - reach, 0), mini(cx + reach + 1, n)):
+					if Vector2(float(x) + 0.5, float(z) + 0.5).distance_to(p) <= radius:
+						wet[z * n + x] = 1
+	return wet
+
+## Longest stretch (cells) of `points` inside the river corridor `wet`.
+static func _wet_run(points: Array[Vector2], wet: PackedByteArray, n: int) -> float:
+	var longest := 0.0
+	var current := 0.0
+	for i in points.size():
+		var p := points[i]
+		var cx := int(floorf(p.x))
+		var cz := int(floorf(p.y))
+		var inside := cx >= 0 and cz >= 0 and cx < n and cz < n and wet[cz * n + cx] != 0
+		if inside and i > 0:
+			current += p.distance_to(points[i - 1])
+			longest = maxf(longest, current)
+		elif not inside:
+			current = 0.0
+	return longest
 
 ## Dried waterholes on flat open ground, away from each other and the tracks.
 static func _add_waterholes(

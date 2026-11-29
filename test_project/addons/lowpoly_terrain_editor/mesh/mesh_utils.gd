@@ -54,6 +54,28 @@ static func add_oriented_triangle_uv(vertices: Array, normals: Array, uvs: Array
 	normals.append_array([n, n, n])
 	uvs.append_array([uv_a, uv_b, uv_c])
 
+## add_upward_triangle_uv() with a second UV set (`uv2s`) and a third
+## per-vertex Vector2 (`extras`, e.g. the river current), swapped with the
+## first when the winding is turned.
+static func add_upward_triangle_uv2(vertices: Array, normals: Array, uvs: Array, uv2s: Array, a: Vector3, b: Vector3, c: Vector3,
+		uv_a: Vector2, uv_b: Vector2, uv_c: Vector2, uv2_a: Vector2, uv2_b: Vector2, uv2_c: Vector2,
+		extras: Array, extra_a: Vector2, extra_b: Vector2, extra_c: Vector2) -> void:
+	var desired_normal := upward_face_normal(a, b, c)
+	var cross := (b - a).cross(c - a)
+	if cross.length_squared() <= 0.0000001:
+		return
+	if cross.dot(desired_normal) > 0.0:
+		vertices.append_array([a, c, b])
+		uvs.append_array([uv_a, uv_c, uv_b])
+		uv2s.append_array([uv2_a, uv2_c, uv2_b])
+		extras.append_array([extra_a, extra_c, extra_b])
+	else:
+		vertices.append_array([a, b, c])
+		uvs.append_array([uv_a, uv_b, uv_c])
+		uv2s.append_array([uv2_a, uv2_b, uv2_c])
+		extras.append_array([extra_a, extra_b, extra_c])
+	normals.append_array([desired_normal, desired_normal, desired_normal])
+
 static func add_upward_triangle_uv(vertices: Array, normals: Array, uvs: Array, a: Vector3, b: Vector3, c: Vector3, uv_a: Vector2, uv_b: Vector2, uv_c: Vector2) -> void:
 	var desired_normal := upward_face_normal(a, b, c)
 	var cross := (b - a).cross(c - a)
@@ -72,8 +94,10 @@ static func add_upward_triangle_uv(vertices: Array, normals: Array, uvs: Array, 
 
 ## Appends a triangle surface to `mesh`. Does nothing for empty geometry.
 ## `material` is assigned as-is (not copied), so surfaces built from the same
-## cached material share it. Optional `uvs` / `colors` must match `vertices`.
-static func add_surface(mesh: ArrayMesh, vertices: Array, normals: Array, material: Material, uvs: Array = [], colors: Array = []) -> void:
+## cached material share it. Optional `uvs` / `colors` / `uv2s` / `custom0`
+## (Vector2 per vertex, CUSTOM0 as RG float) must match `vertices`.
+static func add_surface(mesh: ArrayMesh, vertices: Array, normals: Array, material: Material, uvs: Array = [], colors: Array = [], uv2s: Array = [],
+		custom0: Array = []) -> void:
 	if vertices.is_empty():
 		return
 
@@ -85,8 +109,14 @@ static func add_surface(mesh: ArrayMesh, vertices: Array, normals: Array, materi
 		arrays[Mesh.ARRAY_TEX_UV] = PackedVector2Array(uvs)
 	if colors.size() == vertices.size():
 		arrays[Mesh.ARRAY_COLOR] = PackedColorArray(colors)
+	if uv2s.size() == vertices.size():
+		arrays[Mesh.ARRAY_TEX_UV2] = PackedVector2Array(uv2s)
+	var flags := 0
+	if custom0.size() == vertices.size():
+		arrays[Mesh.ARRAY_CUSTOM0] = PackedVector2Array(custom0).to_byte_array().to_float32_array()
+		flags = Mesh.ARRAY_CUSTOM_RG_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
 
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
 	mesh.surface_set_material(mesh.get_surface_count() - 1, material)
 
 ## Tangents for compressed vertices (ARRAY_FLAG_COMPRESS_ATTRIBUTES): Godot
@@ -171,8 +201,11 @@ static func add_splat_surface(mesh: ArrayMesh, vertices: PackedVector3Array, nor
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
 	mesh.surface_set_material(mesh.get_surface_count() - 1, material)
 
-## add_surface() from packed arrays (no conversion).
-static func add_packed_surface(mesh: ArrayMesh, vertices: PackedVector3Array, normals: PackedVector3Array, material: Material, uvs: PackedVector2Array = PackedVector2Array()) -> void:
+## add_surface() from packed arrays (no conversion but the bytes of
+## `custom0`, CUSTOM0 as RG float).
+static func add_packed_surface(mesh: ArrayMesh, vertices: PackedVector3Array, normals: PackedVector3Array, material: Material,
+		uvs: PackedVector2Array = PackedVector2Array(), uv2s: PackedVector2Array = PackedVector2Array(),
+		custom0: PackedVector2Array = PackedVector2Array()) -> void:
 	if vertices.is_empty():
 		return
 	var arrays := []
@@ -181,7 +214,13 @@ static func add_packed_surface(mesh: ArrayMesh, vertices: PackedVector3Array, no
 	arrays[Mesh.ARRAY_NORMAL] = normals
 	if uvs.size() == vertices.size():
 		arrays[Mesh.ARRAY_TEX_UV] = uvs
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	if uv2s.size() == vertices.size():
+		arrays[Mesh.ARRAY_TEX_UV2] = uv2s
+	var flags := 0
+	if custom0.size() == vertices.size():
+		arrays[Mesh.ARRAY_CUSTOM0] = custom0.to_byte_array().to_float32_array()
+		flags = Mesh.ARRAY_CUSTOM_RG_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
 	mesh.surface_set_material(mesh.get_surface_count() - 1, material)
 
 ## Metres the back-face caster sits under the ground (see back_face_caster).

@@ -181,8 +181,12 @@ static func _packed(geometry: Dictionary) -> Dictionary:
 	var vertices: Array = geometry["vertices"]
 	var normals: Array = geometry["normals"]
 	var uvs: Array = geometry["uvs"]
+	var uv2s: Array = geometry.get("uv2s", [])
+	var flows: Array = geometry.get("flows", [])
 	var packed := {"vertices": PackedVector3Array(vertices), "normals": PackedVector3Array(normals),
-		"uvs": PackedVector2Array(uvs) if uvs.size() == vertices.size() else PackedVector2Array()}
+		"uvs": PackedVector2Array(uvs) if uvs.size() == vertices.size() else PackedVector2Array(),
+		"uv2s": PackedVector2Array(uv2s) if uv2s.size() == vertices.size() else PackedVector2Array(),
+		"flows": PackedVector2Array(flows) if flows.size() == vertices.size() else PackedVector2Array()}
 	if geometry.has("collision_vertices"):
 		var collision: Array = geometry["collision_vertices"]
 		packed["collision_vertices"] = PackedVector3Array(collision)
@@ -204,14 +208,21 @@ static func _split(geometry: Dictionary, is_road: bool, grid: Vector3) -> Dictio
 	var vertices: PackedVector3Array = geometry["vertices"]
 	var normals: PackedVector3Array = geometry["normals"]
 	var uvs: PackedVector2Array = geometry["uvs"]
+	var uv2s: PackedVector2Array = geometry.get("uv2s", PackedVector2Array())
+	var flows: PackedVector2Array = geometry.get("flows", PackedVector2Array())
 	var pieces := {}
 	var faces := {}
 	var by_chunk := _chunk_triangles(vertices, grid)
 	for index: int in by_chunk:
 		var triangles: PackedInt32Array = by_chunk[index]
 		var piece_vertices := _pick(vertices, triangles)
-		pieces[index] = pack_arrays([piece_vertices, _pick(normals, triangles),
-			_pick_uvs(uvs, triangles) if not uvs.is_empty() else PackedVector2Array()])
+		var arrays: Array = [piece_vertices, _pick(normals, triangles),
+			_pick_uvs(uvs, triangles) if not uvs.is_empty() else PackedVector2Array()]
+		if not uv2s.is_empty():
+			arrays.append(_pick_uvs(uv2s, triangles))
+			if not flows.is_empty():
+				arrays.append(_pick_uvs(flows, triangles))
+		pieces[index] = pack_arrays(arrays)
 		if is_road:
 			faces[index] = pack_arrays([piece_vertices])
 	if not is_road and geometry.has("collision_vertices"):
@@ -255,11 +266,13 @@ static func unpack_arrays(packed: Array) -> Array:
 		at += size
 	return out
 
-## A split job piece (job["chunks"] entry) as [material, vertices, normals, uvs].
+## A split job piece (job["chunks"] entry) as [material, vertices, normals,
+## uvs, uv2s, flows] (uv2s and flows empty for roads).
 static func piece_arrays(piece: Array) -> Array:
 	var packed: Array = piece[1]
 	var arrays := unpack_arrays(packed)
-	return [piece[0], arrays[0], arrays[1], arrays[2]]
+	return [piece[0], arrays[0], arrays[1], arrays[2], arrays[3] if arrays.size() > 3 else PackedVector2Array(),
+		arrays[4] if arrays.size() > 4 else PackedVector2Array()]
 
 ## A chunk's collision faces of a split job (job["chunk_faces"] entry), all
 ## groups in order.
@@ -370,7 +383,9 @@ static func _add_packed_group(terrain: Node3D, array_mesh: ArrayMesh, collision_
 	var vertices: PackedVector3Array = geometry["vertices"]
 	var normals: PackedVector3Array = geometry["normals"]
 	var uvs: PackedVector2Array = geometry["uvs"]
-	MeshUtils.add_packed_surface(array_mesh, vertices, normals, material, uvs)
+	var uv2s: PackedVector2Array = geometry.get("uv2s", PackedVector2Array())
+	var flows: PackedVector2Array = geometry.get("flows", PackedVector2Array())
+	MeshUtils.add_packed_surface(array_mesh, vertices, normals, material, uvs, uv2s, flows)
 	if _any_collision(group, feature_type, is_road):
 		var faces: PackedVector3Array = geometry["vertices" if is_road else "collision_vertices"]
 		collision_faces.append_array(faces)
@@ -386,7 +401,9 @@ static func _add_group(terrain: Node3D, array_mesh: ArrayMesh, collision_faces: 
 	var vertices: Array = geometry["vertices"]
 	var normals: Array = geometry["normals"]
 	var uvs: Array = geometry["uvs"]
-	MeshUtils.add_surface(array_mesh, vertices, normals, material, uvs)
+	var uv2s: Array = geometry.get("uv2s", [])
+	var flows: Array = geometry.get("flows", [])
+	MeshUtils.add_surface(array_mesh, vertices, normals, material, uvs, [], uv2s, flows)
 	if _any_collision(group, feature_type, is_road):
 		var faces: Array = geometry["vertices" if is_road else "collision_vertices"]
 		collision_faces.append_array(PackedVector3Array(faces))

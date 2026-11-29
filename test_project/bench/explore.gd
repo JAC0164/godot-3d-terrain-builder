@@ -8,7 +8,11 @@ extends Node3D
 ## user://explore.png once the player stands, then quit, --open-world: the
 ## open world (as `open_world`), --phone-quality: world/phone_quality.gd on a
 ## computer too (on a phone it is always on: dynamic 3D resolution, no glow,
-## no sun shadows: 52-54 fps on a Tecno CL6k).
+## no sun shadows: 52-54 fps on a Tecno CL6k), --fleuve: the wide river
+## map of tools/render_fleuve.gd (a 24 m river, two tributaries, tracks
+## fording it), the player on its bank. Under the river water (the camera
+## below TerrainRuntime.get_water_level) the view turns blue: how a game can
+## tell the player is in the water.
 
 const ADDON := "res://addons/lowpoly_terrain_editor/"
 const Meta = preload(ADDON + "core/terrain_meta.gd")
@@ -42,6 +46,11 @@ var _status: Label
 var _fps_label: Label
 var _quality: PhoneQuality
 var _controls: TouchControls
+var _runtime: TerrainRuntime
+var _player: FpsPlayer
+var _underwater: ColorRect
+var _spawn := Vector3(0, 80, 0)
+var _spawn_look := Vector3.INF
 
 func _process(_delta: float) -> void:
 	var scale_text := _quality.scale_text() if _quality != null else ""
@@ -50,6 +59,10 @@ func _process(_delta: float) -> void:
 " + scale_text if scale_text != "" else "")
 	if _controls != null:
 		_controls.status_text = scale_text
+	if _player != null and _underwater != null:
+		# NAN (no river water there) compares false: not under water.
+		var eye := _player.camera.global_position
+		_underwater.visible = eye.y < _runtime.get_water_level(eye)
 
 func _ready() -> void:
 	var layer := CanvasLayer.new()
@@ -65,6 +78,7 @@ func _ready() -> void:
 	_status.add_theme_constant_override("outline_size", maxi(4, int(height / 150.0)))
 	if OS.get_cmdline_user_args().has("--open-world"):
 		open_world = true
+	var fleuve := OS.get_cmdline_user_args().has("--fleuve")
 	_status.text = ("Génération du monde ouvert %d…" if open_world else "Génération de la carte %d…") % map_seed
 	layer.add_child(_status)
 	# Let the text show before the generation (a fraction of a second).
@@ -75,9 +89,29 @@ func _ready() -> void:
 	_terrain.name = "LowpolyTerrain"
 	add_child(_terrain)
 	TerrainData.initialize(_terrain)
-	MapGenerator.generate(_terrain, load(OPEN_WORLD_RECIPE if open_world else RECIPE), map_seed)
+	var recipe: Resource = load(OPEN_WORLD_RECIPE if open_world else RECIPE)
+	if fleuve:
+		recipe = recipe.duplicate()
+		recipe.set("size", 256)
+		recipe.set("cell_size", 1.5)
+		recipe.set("river_count", 3)
+		recipe.set("river_width", 16)
+		recipe.set("river_depth", 3.5)
+		recipe.set("river_meander", 0.75)
+		recipe.set("track_count", 2)
+	MapGenerator.generate(_terrain, recipe, map_seed)
 	var size: float = float(_terrain.get_meta(Meta.WORLD_SIZE))
-	if not open_world:
+	if fleuve:
+		# On the main river's bank, 8 m from the water.
+		var main: Array = ((_terrain.get_meta(Meta.RIVERS) as Array)[0] as Dictionary)["points"]
+		var k := main.size() * 2 / 5
+		var a: Vector2 = main[k]
+		var b: Vector2 = main[mini(k + 2, main.size() - 1)]
+		var width: float = float(_terrain.get_meta(Meta.RIVER_WIDTH, 24.0))
+		var bank := a + (b - a).normalized().orthogonal() * (width * 0.5 + 8.0)
+		_spawn = Vector3(bank.x, 80.0, bank.y)
+		_spawn_look = Vector3(b.x, 0.0, b.y)
+	elif not open_world:
 		# One river across the map (the generator draws none).
 		var points: Array[Vector2] = []
 		for i in 9:
@@ -106,6 +140,7 @@ func _ready() -> void:
 	else:
 		_camera.look_at_from_position(Vector3(0, 40, size * 0.3), Vector3.ZERO)
 	var runtime := TerrainRuntime.new()
+	_runtime = runtime
 	runtime.name = String(Meta.RUNTIME_NODE_NAME)
 	# Details built around the player only, following them.
 	runtime.stream_details = stream
@@ -126,13 +161,28 @@ func _spawn_player() -> void:
 	if touch:
 		player.touch_mode = true
 	add_child(player)
+	_player = player as FpsPlayer
 	if open_world:
 		(player as FpsPlayer).camera.far = OPEN_WORLD_FAR + 100.0
 	# Drops onto the ground on its first physics frame (snap_to_ground).
-	player.global_position = Vector3(0, 80, 0)
+	player.global_position = _spawn
+	if _spawn_look != Vector3.INF:
+		var to := _spawn_look - _spawn
+		player.rotation.y = atan2(-to.x, -to.z)
 	_camera.queue_free()
 	_camera = null
 	_status.text = ""
+	# A blue veil over the view while the camera is under the water.
+	var water_layer := CanvasLayer.new()
+	water_layer.name = "UnderwaterLayer"
+	add_child(water_layer)
+	_underwater = ColorRect.new()
+	_underwater.name = "Underwater"
+	_underwater.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_underwater.color = Color(0.08, 0.32, 0.36, 0.55)
+	_underwater.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_underwater.visible = false
+	water_layer.add_child(_underwater)
 	if touch:
 		var layer := CanvasLayer.new()
 		add_child(layer)

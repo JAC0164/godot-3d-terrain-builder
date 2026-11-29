@@ -461,6 +461,13 @@ func get_height_range() -> Vector2:
 func get_intersection(from: Vector3, direction: Vector3, max_distance: float = 1000.0) -> Vector3:
 	return _current_query().get_intersection(from, direction, max_distance)
 
+## Global Y of the river water surface over `global_position`, NAN where
+## there is no river water (LowpolyTerrainQuery.get_water_level). Under water:
+## `global_position.y < get_water_level(global_position)`; depth there:
+## get_water_level() - get_height().
+func get_water_level(global_position: Vector3) -> float:
+	return _current_query().get_water_level(global_position)
+
 ## A copy of the ground data to ask from a worker thread (it does not follow
 ## later edits: ask again after terrain_changed).
 func get_query() -> LowpolyTerrainQuery:
@@ -1675,7 +1682,9 @@ func _attach_roads(c: Vector2i) -> void:
 		var vertices: PackedVector3Array = piece[1]
 		var normals: PackedVector3Array = piece[2]
 		var uvs: PackedVector2Array = piece[3]
-		MeshUtils.add_packed_surface(mesh, vertices, normals, material, uvs)
+		var uv2s: PackedVector2Array = piece[4]
+		var flows: PackedVector2Array = piece[5]
+		MeshUtils.add_packed_surface(mesh, vertices, normals, material, uvs, uv2s, flows)
 	var roads := MeshInstance3D.new()
 	roads.name = ROADS_NAME
 	roads.mesh = mesh

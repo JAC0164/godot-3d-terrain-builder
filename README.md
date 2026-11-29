@@ -34,3 +34,6 @@ Godot **4.7** (tested with 4.7.2), Forward+, Mobile and Compatibility renderers.
 
 Version 0.0.1 by Galsen Games Studio, based on the original Lowpoly Terrain Editor (1.0) by
 [OriginlessGamer](https://www.youtube.com/@OriginlessGamerApps).
+
+The river water look (ripples following the current, depth colour and clarity) follows
+[Waterways](https://github.com/Arnklit/Waterways) by Kasper Arnklit Frandsen (MIT).

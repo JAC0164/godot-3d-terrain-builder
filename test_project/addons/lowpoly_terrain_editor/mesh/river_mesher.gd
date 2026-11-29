@@ -346,8 +346,10 @@ static func water_begin(terrain: Node3D, carve: PackedFloat32Array, rivers: Arra
 	var vertices: Array[Vector3] = []
 	var normals: Array[Vector3] = []
 	var uvs: Array[Vector2] = []
+	var uv2s: Array[Vector2] = []
+	var flows: Array[Vector2] = []
 	var collision_vertices: Array[Vector3] = []
-	var state := {"vertices": vertices, "normals": normals, "uvs": uvs, "collision_vertices": collision_vertices,
+	var state := {"vertices": vertices, "normals": normals, "uvs": uvs, "uv2s": uv2s, "flows": flows, "collision_vertices": collision_vertices,
 		"cells": [], "phase": 0, "next": 0}
 	if rivers.is_empty():
 		return state
@@ -432,7 +434,8 @@ static func water_begin(terrain: Node3D, carve: PackedFloat32Array, rivers: Arra
 	# Hot loops below: read the terrain data once and sample each grid corner
 	# once (same function and inputs, so the same heights).
 	var heights: PackedFloat32Array = terrain.get_meta(Meta.HEIGHTS)
-	var corner_levels := _corner_levels(heights, resolution, world_size, rivers, spacing)
+	var corner_flows: Dictionary = {}
+	var corner_levels := _corner_levels(heights, resolution, world_size, rivers, spacing, corner_flows)
 	var surface_heights: Dictionary = {}
 	var surface_at := func(x: int, z: int) -> Vector3:
 		var corner := Vector2i(x, z)
@@ -462,7 +465,8 @@ static func water_begin(terrain: Node3D, carve: PackedFloat32Array, rivers: Arra
 		bed_heights[corner] = bed
 		return bed
 
-	state.merge({"cells": water_cells.keys(), "water_cells": water_cells, "surface_at": surface_at, "bed_at": bed_at, "tile_size": tile_size}, true)
+	state.merge({"cells": water_cells.keys(), "water_cells": water_cells, "surface_at": surface_at, "bed_at": bed_at,
+		"corner_flows": corner_flows, "tile_size": tile_size}, true)
 	return state
 
 ## Builds the next water cells of water_begin()'s state: every water top
@@ -478,6 +482,9 @@ static func water_step(state: Dictionary, budget_usec: int = 0) -> bool:
 	var vertices: Array[Vector3] = state["vertices"]
 	var normals: Array[Vector3] = state["normals"]
 	var uvs: Array[Vector2] = state["uvs"]
+	var uv2s: Array[Vector2] = state["uv2s"]
+	var flows: Array[Vector2] = state["flows"]
+	var corner_flows: Dictionary = state["corner_flows"]
 	var collision_vertices: Array[Vector3] = state["collision_vertices"]
 	var surface_at: Callable = state["surface_at"]
 	var water_cells: Dictionary = state["water_cells"]
@@ -505,8 +512,26 @@ static func water_step(state: Dictionary, budget_usec: int = 0) -> bool:
 			var uv_b := Vector2(b.x / tile_size, b.z / tile_size)
 			var uv_c := Vector2(c.x / tile_size, c.z / tile_size)
 			var uv_d := Vector2(d.x / tile_size, d.z / tile_size)
-			MeshUtils.add_upward_triangle_uv(vertices, normals, uvs, a, b, c, uv_a, uv_b, uv_c)
-			MeshUtils.add_upward_triangle_uv(vertices, normals, uvs, a, c, d, uv_a, uv_c, uv_d)
+			# Water depth over the bed at each corner (UV2.x, metres; UV2.y = 1:
+			# known), for the water shader's shallow / deep look.
+			var bed_a: float = bed_at.call(x, z)
+			var bed_b: float = bed_at.call(x + 1, z)
+			var bed_c: float = bed_at.call(x + 1, z + 1)
+			var bed_d: float = bed_at.call(x, z + 1)
+			var depth_a := Vector2(maxf(a.y - bed_a, 0.0), 1.0)
+			var depth_b := Vector2(maxf(b.y - bed_b, 0.0), 1.0)
+			var depth_c := Vector2(maxf(c.y - bed_c, 0.0), 1.0)
+			var depth_d := Vector2(maxf(d.y - bed_d, 0.0), 1.0)
+			# The current at each corner (CUSTOM0: downstream direction x
+			# strength, 0..1), for the water shader's flowing ripples.
+			var flow_a: Vector2 = corner_flows.get(Vector2i(x, z), Vector2.ZERO)
+			var flow_b: Vector2 = corner_flows.get(Vector2i(x + 1, z), Vector2.ZERO)
+			var flow_c: Vector2 = corner_flows.get(Vector2i(x + 1, z + 1), Vector2.ZERO)
+			var flow_d: Vector2 = corner_flows.get(Vector2i(x, z + 1), Vector2.ZERO)
+			MeshUtils.add_upward_triangle_uv2(vertices, normals, uvs, uv2s, a, b, c, uv_a, uv_b, uv_c, depth_a, depth_b, depth_c,
+				flows, flow_a, flow_b, flow_c)
+			MeshUtils.add_upward_triangle_uv2(vertices, normals, uvs, uv2s, a, c, d, uv_a, uv_c, uv_d, depth_a, depth_c, depth_d,
+				flows, flow_a, flow_c, flow_d)
 			MeshUtils.add_upward_triangle(collision_vertices, [], a, b, c)
 			MeshUtils.add_upward_triangle(collision_vertices, [], a, c, d)
 		else:
@@ -515,17 +540,29 @@ static func water_step(state: Dictionary, budget_usec: int = 0) -> bool:
 			# one continuous body.
 			for direction: Vector2i in [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]:
 				_add_boundary_skirt(water_cells, cell.x, cell.y, direction, surface_at, bed_at, vertices, normals, uvs, tile_size)
+			# The skirts: the shore (depth 0, still water).
+			while uv2s.size() < vertices.size():
+				uv2s.append(Vector2(0.0, 1.0))
+			while flows.size() < vertices.size():
+				flows.append(Vector2.ZERO)
 	state["phase"] = phase
 	state["next"] = next
 	return phase >= 2
 
-## {vertices, normals, uvs, collision_vertices} of a finished water_step() state.
+## {vertices, normals, uvs, uv2s, flows, collision_vertices} of a finished
+## water_step() state. uv2s: (water depth in metres, 1) per vertex; flows:
+## the current (downstream direction x strength 0..1, X / Z) per vertex.
 static func water_result(state: Dictionary) -> Dictionary:
-	return {"vertices": state["vertices"], "normals": state["normals"], "uvs": state["uvs"], "collision_vertices": state["collision_vertices"]}
+	return {"vertices": state["vertices"], "normals": state["normals"], "uvs": state["uvs"], "uv2s": state["uv2s"],
+		"flows": state["flows"], "collision_vertices": state["collision_vertices"]}
 
 ## Water level of the nearest river centre line at each grid corner near the
 ## rivers: {Vector2i corner: Vector2(distance, level)} (see water_levels).
-static func _corner_levels(heights: PackedFloat32Array, resolution: int, world_size: float, rivers: Array, spacing: float) -> Dictionary:
+## `flows` gets the current there: {corner: Vector2} downstream (the way the
+## level goes down; along the points when level), strongest mid-river and
+## where the river drops, weak at the banks (length 0..1).
+static func _corner_levels(heights: PackedFloat32Array, resolution: int, world_size: float, rivers: Array, spacing: float,
+		flows: Dictionary = {}) -> Dictionary:
 	var nearest: Dictionary = {}
 	var half := world_size * 0.5
 	for river_variant: Variant in rivers:
@@ -539,11 +576,16 @@ static func _corner_levels(heights: PackedFloat32Array, resolution: int, world_s
 		var line := water_levels(heights, resolution, world_size, raw_points)
 		var points: Array[Vector2] = line["points"]
 		var levels: PackedFloat32Array = line["levels"]
+		var half_width := maxf(raw_width, 0.01) * 0.5
+		var downhill := _downhill_signs(levels)
 		for i in range(points.size() - 1):
 			var a: Vector2 = points[i]
 			var ab: Vector2 = points[i + 1] - a
 			var length_squared := ab.length_squared()
 			var inverse_length := 1.0 / length_squared if length_squared > 0.000001 else 0.0
+			var drop := levels[i] - levels[i + 1]
+			var downstream := downhill[i] * ab.normalized()
+			var slope_boost := clampf(0.6 + absf(drop) * sqrt(inverse_length) * 40.0, 0.6, 1.0)
 			var min_x := clampi(int(floorf((minf(a.x, a.x + ab.x) - reach + half) / spacing)), 0, resolution - 1)
 			var max_x := clampi(int(ceilf((maxf(a.x, a.x + ab.x) + reach + half) / spacing)), 0, resolution - 1)
 			var min_z := clampi(int(floorf((minf(a.y, a.y + ab.y) - reach + half) / spacing)), 0, resolution - 1)
@@ -560,7 +602,44 @@ static func _corner_levels(heights: PackedFloat32Array, resolution: int, world_s
 						if not (distance < previous_nearest.x):
 							continue
 					nearest[corner] = Vector2(distance, lerpf(levels[i], levels[i + 1], t))
+					var across := distance / half_width
+					flows[corner] = downstream * clampf(1.0 - across * across, 0.15, 1.0) * slope_boost
 	return nearest
+
+## Which way each segment of a water_levels() line flows: 1 along the
+## points, -1 against, from the level drop; a level stretch takes the way of
+## the nearest segment that drops (all level: along the points).
+static func _downhill_signs(levels: PackedFloat32Array) -> PackedFloat32Array:
+	var count := maxi(levels.size() - 1, 0)
+	var signs := PackedFloat32Array()
+	signs.resize(count)
+	var gap := PackedInt32Array()
+	gap.resize(count)
+	var last := 0.0
+	var since := 1 << 30
+	for i in count:
+		var drop := levels[i] - levels[i + 1]
+		if absf(drop) > 0.0005:
+			last = signf(drop)
+			since = 0
+		else:
+			since += 1
+		signs[i] = last
+		gap[i] = since
+	last = 0.0
+	since = 1 << 30
+	for i in range(count - 1, -1, -1):
+		var drop := levels[i] - levels[i + 1]
+		if absf(drop) > 0.0005:
+			last = signf(drop)
+			since = 0
+		else:
+			since += 1
+		if since < gap[i] or signs[i] == 0.0:
+			signs[i] = last
+		if signs[i] == 0.0:
+			signs[i] = 1.0
+	return signs
 
 ## Closes an exposed water edge down to the carved river bed, so the water
 ## reads as a body at the banks and stroke tips instead of a paper-thin plane.
