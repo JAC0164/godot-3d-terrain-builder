@@ -186,7 +186,8 @@ Les points restants, traités ou mesurés sur PC seulement (le téléphone atten
 - **Avant :** le lit des rivières et des mares était refait sur toute la carte : 60 ms pour les 2 rivières, 37 ms pour les 63 mares et 30 ms pour chercher ce qui avait changé, soit environ 100 ms sur 1 024 cases.
 - **Maintenant :** `TerrainBuilder.rebuild_river_carve_near` ne refait que les points qui peuvent changer :
   - les points modifiés ;
-  - les tronçons de rivière dont le niveau d'eau a bougé (`RiverMesher.changed_window`). Le niveau ne fait que descendre depuis chaque bout, donc creuser peut abaisser un long tronçon.
+  - les tronçons de rivière dont le niveau d'eau a bougé (`RiverMesher.changed_windows`). Le niveau ne fait que descendre depuis chaque bout, donc creuser peut abaisser un long tronçon.
+  - Ces tronçons donnent de petites fenêtres le long de la rivière (une tous les 8 points), réunies en un masque de blocs 8 × 8, et non plus un seul rectangle qui couvrait presque toute la carte quand la rivière serpente.
 
   Les mares ne dépendent pas des hauteurs, donc elles ne changent jamais avec un trou.
 - **Résultat identique au calcul complet,** vérifié par le nouveau `check_river_carve_near.gd` (dans `run_checks`) : 64 modifications sur des rivières et des mares, et chaque chunk modifié est bien rendu.
@@ -195,9 +196,11 @@ Les points restants, traités ou mesurés sur PC seulement (le téléphone atten
 |---|---|---|
 | Petite bosse sur la rivière | ~100 ms | **7 ms** (dont 3,5 ms pour relire le niveau de l'eau) |
 | Bosse, moyenne de 8 | ~115 ms | **9 ms** (au pire 15 ms) |
-| Creux, moyenne de 8 | ~115 ms | **23 ms** (au pire 68 ms) |
-| Trou profond de 8 m, moyenne de 8 | ~115 ms | **55 ms** (au pire 114 ms, quand le niveau baisse sur toute la rivière) |
-| Savane 192, moyenne | 10,7 ms | **2,1 ms** |
+| Creux, moyenne de 8 | ~115 ms | **18 – 20 ms** (au pire 47 ms ; 23 et 68 ms avec un seul rectangle) |
+| Trou profond de 8 m, moyenne de 8 | ~115 ms | **38 – 43 ms** (au pire 56 – 69 ms ; 55 et 114 ms avec un seul rectangle) |
+| Savane 192, moyenne | 10,7 ms | **2,8 ms** (trou profond au pire 11 – 12 ms) |
+
+Ce qui reste dans un trou profond est du vrai travail : relire le niveau de l'eau des 2 rivières (environ 4 ms) et recreuser les quelque 38 000 points dont le niveau a baissé.
 
 Le même calcul sert dans l'éditeur, à la fin d'un coup de pinceau près d'une rivière.
 
@@ -238,9 +241,12 @@ Mesure faite avec `audit_perf --no_details=1`, avec ou sans `--textured=1`. Les 
 | `commit_edits`, trou sans route | 44 – 89 ms | **0,8 – 1,1 ms** |
 | `commit_edits`, trou sur une route | 50 – 89 ms | **2,1 – 2,2 ms** |
 | Pire image ensuite, sans route | 2,6 – 2,8 ms | 1,6 – 1,8 ms |
-| Pire image ensuite, avec route | 13 – 15 ms | 13 – 15 ms (l'arrivée des routes, inchangée) |
+| Pire image ensuite, avec route | 13 – 15 ms | **4,9 – 6,0 ms** |
+
+**Arrivée des routes :** la collision des routes était une seule forme pour tout le réseau, refaite d'un coup (`set_faces`, environ 9 ms). Maintenant elle est découpée par chunk sur un fil séparé (`_start_road_shapes`). `_step_road_shapes` remplace ensuite une forme de chunk modifié par image. La forme unique du chargement disparaît dès que chaque chunk a la sienne. Les 4 – 6 ms qui restent viennent de l'assemblage du maillage des routes sur le fil principal.
 
 **Contrôle :** le nouveau `check_edit_chunks_threaded.gd` (dans `run_checks`) vérifie trois choses :
 - 0 chunk sur 16 diffère du builder du fil principal, même après deux modifications coup sur coup ;
 - la collision suit ;
-- avec `ground_threads` désactivé, les maillages sont identiques.
+- avec `ground_threads` désactivé, les maillages sont identiques ;
+- après deux modifications sur une route, la collision découpée contient toutes les faces du maillage des routes (27 741 sommets sur 27 741), la forme unique a disparu, et un rayon touche la route.

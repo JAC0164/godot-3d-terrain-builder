@@ -589,11 +589,14 @@ ui/
   bounding box, which covers most of a 1 024 map: an edit away from the water
   skips the ~105 ms carve. An edit that is near only recomputes where the
   carve can change (`rebuild_river_carve_near`): the edited vertices, plus
-  the stretches whose level or ground moved (`RiverMesher.changed_window`
-  compares the `river_lines` cached with the carve). The vertices there are
-  zeroed and redone by `carve_lines` and `WaterholeMesher.add_carve` on that
-  window, which give the same value as a whole-map pass (a max of every
-  segment / basin reaching the vertex). Waterholes do not depend on the
+  the stretches whose level or ground moved (`RiverMesher.changed_windows`
+  compares the `river_lines` cached with the carve: one small window per
+  run of 8 centre line points, so a dip that lowers a long winding reach
+  does not give one box over most of the map). The windows become a mask of
+  8 x 8 vertex blocks; the masked vertices are zeroed and redone by one
+  `carve_lines` and one `WaterholeMesher.add_carve` pass (segments and
+  basins that reach no masked block skipped), which give the same value as
+  a whole-map pass (a max of every segment / basin reaching the vertex). Waterholes do not depend on the
   heights. Any change to the rivers themselves, or no cache yet, falls back
   to the whole map. Checked by `test_project/tools/check_river_level.gd`,
   `check_river_near.gd` (an edit called far never changes the carve),
@@ -657,7 +660,12 @@ ui/
   far blocks) and emits `terrain_changed(rect)`. Roads and rivers are made
   again on worker threads (`_start_edit_roads`: cut by chunk with
   stream_ground, one mesh on a ground built whole) and put in place a few
-  frames later; `is_streaming_idle` is false meanwhile. The chunks too: with
+  frames later; `is_streaming_idle` is false meanwhile. On a ground built
+  whole their collision is cut by chunk on a worker too
+  (`_start_road_shapes`: `FeatureMesher.faces_by_chunk`), then
+  `_step_road_shapes` replaces one changed chunk's shape per frame; the
+  single shape of the whole network (FEATURE_OWNER, from the load) goes once
+  every chunk has its own (one `set_faces` of the whole network took ~9 ms). The chunks too: with
   stream_ground through the streaming queue, on a ground built whole by
   `_start_edit_chunks` (one worker task per chunk: build_chunk_arrays +
   pack_chunk on a thread_snapshot, the same arrays as rebuild_chunk) and
@@ -668,7 +676,8 @@ ui/
   data at once, the collision follows a few frames later. `ground_threads`
   off, or the editor stream: the chunks are made in the call, as before.
   Checked by `check_edit_chunks_threaded.gd` (same meshes as the
-  main-thread builder, a second edit during the tasks is not lost).
+  main-thread builder, a second edit during the tasks is not lost, the
+  road collision cut by chunk holds every road face and a ray hits it).
   `export_edits()` =
   the heights and cell styles that differ from the data at load (or after
   the generated map): for each 32 x 32 block that holds some, a bit mask of

@@ -355,7 +355,8 @@ func rebuild_river_carve(terrain: Node3D) -> Array[Vector2i]:
 ## local X/Z) and nothing else (rivers, waterholes): only the vertices whose
 ## carve can change are recomputed. Those are the edited ones, plus the
 ## stretches of river whose water level moved (a level only goes down from
-## each end, so a dip can lower a long reach). Falls back to the whole map
+## each end, so a dip can lower a long reach: small windows along it,
+## RiverMesher.changed_windows). Falls back to the whole map
 ## when there is no cache yet or the rivers differ from it.
 func rebuild_river_carve_near(terrain: Node3D, rect: Rect2) -> Array[Vector2i]:
 	var terrain_id := terrain.get_instance_id()
@@ -365,8 +366,8 @@ func rebuild_river_carve_near(terrain: Node3D, rect: Rect2) -> Array[Vector2i]:
 		return rebuild_river_carve(terrain)
 	var old_lines: Array[Dictionary] = _river_lines_cache[terrain_id]
 	var lines := RiverMesher.river_lines(terrain)
-	var level_window: Variant = RiverMesher.changed_window(terrain, old_lines, lines)
-	if level_window == null:
+	var level_windows: Variant = RiverMesher.changed_windows(terrain, old_lines, lines)
+	if level_windows == null:
 		return rebuild_river_carve(terrain)
 	# The edited vertices (bed = heights - level there), one cell more.
 	var world_size: float = terrain.get_meta(Meta.WORLD_SIZE)
@@ -376,25 +377,54 @@ func rebuild_river_carve_near(terrain: Node3D, rect: Rect2) -> Array[Vector2i]:
 	var z0 := clampi(int(floorf((rect.position.y + half) / spacing)) - 1, 0, resolution)
 	var x1 := clampi(int(ceilf((rect.end.x + half) / spacing)) + 2, 0, resolution)
 	var z1 := clampi(int(ceilf((rect.end.y + half) / spacing)) + 2, 0, resolution)
-	var window := Rect2i(x0, z0, x1 - x0, z1 - z0)
-	var level_rect: Rect2i = level_window
-	if level_rect.has_area():
-		window = window.merge(level_rect)
-	# Copy (the cached carve is shared with queries and never written).
+	var windows: Array[Rect2i] = [Rect2i(x0, z0, x1 - x0, z1 - z0)]
+	var level_rects: Array[Rect2i] = level_windows
+	for level_rect in level_rects:
+		if level_rect.has_area():
+			windows.append(level_rect)
+	# The windows as blocks of 8 x 8 vertices (they overlap along a river:
+	# each vertex is carved once), and the box around those blocks.
+	var shift := RiverMesher.BLOCK_SHIFT
+	var blocks_wide := RiverMesher.block_width(resolution)
+	var mask := PackedByteArray()
+	mask.resize(blocks_wide * blocks_wide)
+	var blocks: Array[Vector2i] = []
+	var box := Rect2i()
+	for window in windows:
+		if not window.has_area():
+			continue
+		var bx0 := window.position.x >> shift
+		var bz0 := window.position.y >> shift
+		var bx1 := (window.end.x - 1) >> shift
+		var bz1 := (window.end.y - 1) >> shift
+		for bz in range(bz0, bz1 + 1):
+			for bx in range(bx0, bx1 + 1):
+				if mask[bz * blocks_wide + bx] == 0:
+					mask[bz * blocks_wide + bx] = 1
+					blocks.append(Vector2i(bx, bz))
+		var covered := Rect2i(bx0 << shift, bz0 << shift, (bx1 - bx0 + 1) << shift, (bz1 - bz0 + 1) << shift)
+		box = covered if not box.has_area() else box.merge(covered)
+	box = box.intersection(Rect2i(0, 0, resolution, resolution))
+	# Copy (the cached carve is shared with queries and never written),
+	# the masked vertices cleared, then carved again.
 	var carve := previous.duplicate()
-	for z in range(window.position.y, window.end.y):
-		var row := z * resolution
-		for x in range(window.position.x, window.end.x):
-			carve[row + x] = 0.0
-	RiverMesher.carve_lines(terrain, carve, lines, window)
-	WaterholeMesher.add_carve(terrain, carve, window)
+	var size := 1 << shift
+	for block in blocks:
+		for z in range(block.y * size, mini(block.y * size + size, resolution)):
+			var row := z * resolution
+			for x in range(block.x * size, mini(block.x * size + size, resolution)):
+				carve[row + x] = 0.0
+	RiverMesher.carve_lines(terrain, carve, lines, box, mask)
+	WaterholeMesher.add_carve(terrain, carve, box, mask)
 	_river_lines_cache[terrain_id] = lines
-	return _store_carve(terrain, previous, carve, window)
+	return _store_carve(terrain, previous, carve, box, blocks)
+
 
 ## Caches `carve`, tells the feature cache and the editor stream, and returns
 ## the chunks whose carve differs from `previous` (looked for in `window`,
-## grid vertices; none when the grid size changed).
-func _store_carve(terrain: Node3D, previous: PackedFloat32Array, carve: PackedFloat32Array, window: Rect2i) -> Array[Vector2i]:
+## grid vertices, only in `blocks` when given: RiverMesher mask blocks;
+## none when the grid size changed).
+func _store_carve(terrain: Node3D, previous: PackedFloat32Array, carve: PackedFloat32Array, window: Rect2i, blocks: Array[Vector2i] = []) -> Array[Vector2i]:
 	_river_carve_cache[terrain.get_instance_id()] = carve
 	if previous != carve:
 		# Roads and rivers stand on the carved ground.
@@ -407,13 +437,20 @@ func _store_carve(terrain: Node3D, previous: PackedFloat32Array, carve: PackedFl
 		return changed
 	# Changed vertices, gathered in blocks of 8 x 8, then their chunks.
 	var resolution: int = terrain.get_meta(Meta.RESOLUTION)
-	var blocks: Dictionary = {}
-	for z in range(window.position.y, window.end.y):
-		var row := z * resolution
-		for x in range(window.position.x, window.end.x):
-			if carve[row + x] != previous[row + x]:
-				blocks[Vector2i(x >> 3, z >> 3)] = true
-	for block: Vector2i in blocks:
+	var changed_blocks: Dictionary = {}
+	var areas: Array[Rect2i] = [window]
+	if not blocks.is_empty():
+		areas.clear()
+		var size := 1 << RiverMesher.BLOCK_SHIFT
+		for block in blocks:
+			areas.append(Rect2i(block * size, Vector2i(size, size)).intersection(Rect2i(0, 0, resolution, resolution)))
+	for area in areas:
+		for z in range(area.position.y, area.end.y):
+			var row := z * resolution
+			for x in range(area.position.x, area.end.x):
+				if carve[row + x] != previous[row + x]:
+					changed_blocks[Vector2i(x >> 3, z >> 3)] = true
+	for block: Vector2i in changed_blocks:
 		var bounds := {"min_x": block.x * 8, "min_z": block.y * 8, "max_x": mini(block.x * 8 + 7, resolution - 1), "max_z": mini(block.y * 8 + 7, resolution - 1)}
 		for key in chunks_for_vertex_bounds(terrain, bounds):
 			if not changed.has(key):

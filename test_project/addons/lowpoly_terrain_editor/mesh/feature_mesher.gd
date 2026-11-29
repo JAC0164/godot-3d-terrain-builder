@@ -306,6 +306,17 @@ static func _chunk_triangles(vertices: PackedVector3Array, grid: Vector3) -> Dic
 			out[id] = sorted.slice(starts[id], starts[id + 1])
 	return out
 
+## Collision faces (triangle list) cut by chunk: {chunk index (z * chunks +
+## x): PackedVector3Array}, each triangle in the chunk of its centre, in the
+## same order. Pure data (worker thread); `grid` = chunk_grid().
+static func faces_by_chunk(faces: PackedVector3Array, grid: Vector3) -> Dictionary:
+	var result := {}
+	var by_chunk := _chunk_triangles(faces, grid)
+	for index: int in by_chunk:
+		var triangles: PackedInt32Array = by_chunk[index]
+		result[index] = _pick(faces, triangles)
+	return result
+
 static func _pick(values: PackedVector3Array, triangles: PackedInt32Array) -> PackedVector3Array:
 	var out := PackedVector3Array()
 	out.resize(triangles.size() * 3)

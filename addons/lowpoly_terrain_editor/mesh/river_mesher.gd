@@ -23,6 +23,11 @@ const MeshUtils = preload("mesh_utils.gd")
 ## higher ground, and how far (m) from the water edge a bank may reach.
 const BANK_SLOPE := 1.0
 const MAX_BANK_REACH := 10.0
+## Centre line points per window of changed_windows.
+const WINDOW_POINTS := 8
+## Blocks of the carve masks (carve_lines, WaterholeMesher.add_carve):
+## 1 << BLOCK_SHIFT vertices per side.
+const BLOCK_SHIFT := 3
 
 ## Water level along a river: its centre line resampled at the grid spacing
 ## {points: Array[Vector2], levels: PackedFloat32Array (level of each point,
@@ -95,7 +100,9 @@ static func river_lines(terrain: Node3D) -> Array[Dictionary]:
 ## grid vertices in `window` (vertex x / z, end exclusive). The vertices there
 ## must be 0 first. A vertex gets the same value as from a whole-map pass:
 ## every segment that reaches it is applied (max of all of them).
-static func carve_lines(terrain: Node3D, carve: PackedFloat32Array, lines: Array[Dictionary], window: Rect2i) -> void:
+## `mask` (optional, one byte per block of BLOCK x BLOCK vertices, rows of
+## block_width(resolution)): only the vertices of the blocks set to 1.
+static func carve_lines(terrain: Node3D, carve: PackedFloat32Array, lines: Array[Dictionary], window: Rect2i, mask := PackedByteArray()) -> void:
 	var resolution: int = Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
 	var world_size: float = Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
 	if resolution < 2:
@@ -107,6 +114,8 @@ static func carve_lines(terrain: Node3D, carve: PackedFloat32Array, lines: Array
 	var window_z0 := maxi(window.position.y, 0)
 	var window_x1 := mini(window.end.x, resolution) - 1
 	var window_z1 := mini(window.end.y, resolution) - 1
+	var masked := not mask.is_empty()
+	var blocks_wide := block_width(resolution)
 
 	for line in lines:
 		var width: float = line["width"]
@@ -131,13 +140,18 @@ static func carve_lines(terrain: Node3D, carve: PackedFloat32Array, lines: Array
 			var max_z := mini(int(ceilf((maxf(a.y, b.y) + reach + half) / spacing)), window_z1)
 			if min_x > max_x or min_z > max_z:
 				continue
+			if masked and not _any_block(mask, blocks_wide, min_x, max_x, min_z, max_z):
+				continue
 			var ab := b - a
 			var length_squared := ab.length_squared()
 			var inverse_length := 1.0 / length_squared if length_squared > 0.000001 else 0.0
 
 			for z in range(min_z, max_z + 1):
 				var pz := float(z) * spacing - half
+				var block_row := (z >> BLOCK_SHIFT) * blocks_wide
 				for x in range(min_x, max_x + 1):
+					if masked and mask[block_row + (x >> BLOCK_SHIFT)] == 0:
+						continue
 					# Inlined GridMath.distance_to_segment (hot loop).
 					var point := Vector2(float(x) * spacing - half, pz)
 					var t := clampf((point - a).dot(ab) * inverse_length, 0.0, 1.0)
@@ -153,20 +167,24 @@ static func carve_lines(terrain: Node3D, carve: PackedFloat32Array, lines: Array
 					var bed := lerpf(level_a, level_b, t) - depth * factor + BANK_SLOPE * maxf(distance - flat_radius, 0.0)
 					carve[index] = maxf(carve[index], maxf(depth * factor, heights[index] - bed))
 
-## Grid vertices (x / z, end exclusive) whose river carve may differ between
-## two states of the same rivers (river_lines before and after a height
-## edit): around every centre line point whose level or ground changed, the
-## two segments that touch it, out to the widest bank reach. Empty when
-## nothing changed; null when the rivers themselves differ (points, width,
-## depth: recompute the whole carve then).
-static func changed_window(terrain: Node3D, before: Array[Dictionary], after: Array[Dictionary]) -> Variant:
+## Grid windows (Rect2i of vertices, end exclusive) whose river carve may
+## differ between two states of the same rivers (river_lines before and
+## after a height edit): around every centre line point whose level or
+## ground changed, the two segments that touch it, out to the widest bank
+## reach. A run of such points is cut every WINDOW_POINTS points (the next
+## window starts on the last point of the one before, so no segment falls
+## between two): a dip that lowers a long winding reach gives small windows
+## along it, not one box over most of the map. Empty when nothing changed;
+## null when the rivers themselves differ (points, width, depth: recompute
+## the whole carve then).
+static func changed_windows(terrain: Node3D, before: Array[Dictionary], after: Array[Dictionary]) -> Variant:
 	if before.size() != after.size():
 		return null
 	var resolution: int = Meta.get_int(terrain, Meta.RESOLUTION, Meta.DEFAULT_RESOLUTION)
 	var world_size: float = Meta.get_float(terrain, Meta.WORLD_SIZE, Meta.DEFAULT_WORLD_SIZE)
 	var spacing := world_size / maxf(float(resolution - 1), 1.0)
 	var half := world_size * 0.5
-	var window := Rect2i()
+	var windows: Array[Rect2i] = []
 	for river_index in after.size():
 		var old_line: Dictionary = before[river_index]
 		var new_line: Dictionary = after[river_index]
@@ -181,25 +199,49 @@ static func changed_window(terrain: Node3D, before: Array[Dictionary], after: Ar
 		var points: Array[Vector2] = new_line["points"]
 		var width: float = new_line["width"]
 		var reach := width * 0.5 + MAX_BANK_REACH + spacing
-		var box := Rect2()
-		var found := false
+		# The points of the segments touching a changed point.
+		var marked := PackedByteArray()
+		marked.resize(points.size())
 		for i in points.size():
-			if old_levels[i] == new_levels[i] and old_ground[i] == new_ground[i]:
-				continue
-			for j in range(maxi(i - 1, 0), mini(i + 2, points.size())):
-				if found:
-					box = box.expand(points[j])
-				else:
-					box = Rect2(points[j], Vector2.ZERO)
-					found = true
-		box = box.grow(reach)
-		var x0 := clampi(int(floorf((box.position.x + half) / spacing)), 0, resolution)
-		var z0 := clampi(int(floorf((box.position.y + half) / spacing)), 0, resolution)
-		var x1 := clampi(int(ceilf((box.end.x + half) / spacing)) + 1, 0, resolution)
-		var z1 := clampi(int(ceilf((box.end.y + half) / spacing)) + 1, 0, resolution)
-		var part := Rect2i(x0, z0, x1 - x0, z1 - z0)
-		window = part if window.has_area() == false else window.merge(part)
-	return window
+			if old_levels[i] != new_levels[i] or old_ground[i] != new_ground[i]:
+				for j in range(maxi(i - 1, 0), mini(i + 2, points.size())):
+					marked[j] = 1
+		var box := Rect2()
+		var count := 0
+		for i in points.size() + 1:
+			var inside := i < points.size() and marked[i] == 1
+			if inside:
+				box = Rect2(points[i], Vector2.ZERO) if count == 0 else box.expand(points[i])
+				count += 1
+			if count > 0 and (not inside or count >= WINDOW_POINTS):
+				windows.append(_grid_window(box.grow(reach), half, spacing, resolution))
+				# A long run goes on from its last point (its next segment).
+				count = 0
+				if inside and i + 1 < points.size() and marked[i + 1] == 1:
+					box = Rect2(points[i], Vector2.ZERO)
+					count = 1
+	return windows
+
+## Blocks per row of a carve mask.
+static func block_width(resolution: int) -> int:
+	return (resolution + (1 << BLOCK_SHIFT) - 1) >> BLOCK_SHIFT
+
+## True if a block of `mask` holding vertices x0..x1 / z0..z1 (inclusive) is set.
+static func _any_block(mask: PackedByteArray, blocks_wide: int, x0: int, x1: int, z0: int, z1: int) -> bool:
+	for bz in range(z0 >> BLOCK_SHIFT, (z1 >> BLOCK_SHIFT) + 1):
+		var row := bz * blocks_wide
+		for bx in range(x0 >> BLOCK_SHIFT, (x1 >> BLOCK_SHIFT) + 1):
+			if mask[row + bx] != 0:
+				return true
+	return false
+
+## Grid vertices covering `box` (terrain-local X/Z), end exclusive.
+static func _grid_window(box: Rect2, half: float, spacing: float, resolution: int) -> Rect2i:
+	var x0 := clampi(int(floorf((box.position.x + half) / spacing)), 0, resolution)
+	var z0 := clampi(int(floorf((box.position.y + half) / spacing)), 0, resolution)
+	var x1 := clampi(int(ceilf((box.end.x + half) / spacing)) + 1, 0, resolution)
+	var z1 := clampi(int(ceilf((box.end.y + half) / spacing)) + 1, 0, resolution)
+	return Rect2i(x0, z0, x1 - x0, z1 - z0)
 
 ## True if a river's channel or cut banks may reach `rect` (terrain-local
 ## X/Z): heights changed there can change that river's carve and level.

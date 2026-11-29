@@ -309,6 +309,20 @@ var _edit_roads: Dictionary = {}
 ## their task ran (made again from the new data when it ends).
 var _edit_chunks: Dictionary = {}
 var _edit_stale: Dictionary = {}
+## Ground built whole: the roads / rivers collision cut by chunk after an
+## edit (_start_road_shapes / _step_road_shapes; until then FEATURE_OWNER
+## holds it all). _road_cut: [task id, [cut]] running, _road_cut_next: [faces]
+## to cut after it; _road_target: the last cut {chunk index: faces};
+## _road_shape_queue: chunk indices whose shape is still to replace;
+## _road_chunk_faces / _road_owners: each chunk's current faces and shape
+## owner; _road_split: a cut was taken (FEATURE_OWNER goes when it is in).
+var _road_cut: Array = []
+var _road_cut_next: Array = []
+var _road_target: Dictionary = {}
+var _road_shape_queue: Array[int] = []
+var _road_chunk_faces: Dictionary = {}
+var _road_owners: Dictionary = {}
+var _road_split := false
 
 ## The terrain data is packed in the scene file (core/terrain_storage.gd):
 ## decode it before anything reads it, editor and game alike.
@@ -755,6 +769,25 @@ func _drain_edit_chunks() -> void:
 		source.free()
 	_edit_chunks.clear()
 	_edit_stale.clear()
+	_forget_road_shapes(null)
+
+## Drops the road collision by chunk (its shapes removed from `body` when
+## given): the roads go back to one FEATURE_OWNER shape.
+func _forget_road_shapes(body: StaticBody3D) -> void:
+	if not _road_cut.is_empty():
+		var road_task: int = _road_cut[0]
+		WorkerThreadPool.wait_for_task_completion(road_task)
+	if body != null:
+		for index: int in _road_owners:
+			var owner_id: int = _road_owners[index]
+			body.remove_shape_owner(owner_id)
+	_road_cut = []
+	_road_cut_next = []
+	_road_target = {}
+	_road_shape_queue.clear()
+	_road_chunk_faces.clear()
+	_road_owners.clear()
+	_road_split = false
 
 ## stream_ground: the built chunks are made again on the worker threads and
 ## swapped in when ready (_finish_ground), the others will be built from the
@@ -775,8 +808,79 @@ func _rebuild_streamed_edits(t: Node3D, keys: Array[Vector2i], rect: Rect2, road
 	if body != null:
 		_replace_ground_shape(body, FEATURE_OWNER, faces)
 
+## Cuts `faces` (the roads / rivers collision of a ground built whole) by
+## chunk on a worker; _step_road_shapes then replaces the changed chunks'
+## shapes. A cut still running: these faces are cut when it ends.
+func _start_road_shapes(faces: PackedVector3Array) -> void:
+	if not _road_cut.is_empty():
+		_road_cut_next = [faces]
+		return
+	var grid := FeatureMesher.chunk_grid(_terrain)
+	var result: Array = [{}]
+	var task := WorkerThreadPool.add_task(func() -> void: result[0] = FeatureMesher.faces_by_chunk(faces, grid))
+	_road_cut = [task, result]
+
+## One step of the road collision by chunk: takes a finished cut (queues the
+## chunks whose faces changed), or replaces one queued chunk's shape. The
+## single FEATURE_OWNER shape of the load is removed once every chunk has
+## its own.
+func _step_road_shapes() -> void:
+	var body := _terrain.get_node_or_null(GROUND_COLLISION_NAME) as StaticBody3D
+	if not _road_cut.is_empty():
+		var task_id: int = _road_cut[0]
+		if not WorkerThreadPool.is_task_completed(task_id):
+			return
+		WorkerThreadPool.wait_for_task_completion(task_id)
+		var result: Array = _road_cut[1]
+		var cut: Dictionary = result[0]
+		_road_cut = []
+		_road_shape_queue.clear()
+		var indices := cut.keys()
+		for index: int in _road_chunk_faces:
+			if not cut.has(index):
+				indices.append(index)
+		for index: int in indices:
+			if _road_chunk_faces.get(index) != cut.get(index):
+				_road_shape_queue.append(index)
+		_road_target = cut
+		_road_split = true
+		if not _road_cut_next.is_empty():
+			var next_faces: PackedVector3Array = _road_cut_next[0]
+			_road_cut_next = []
+			_start_road_shapes(next_faces)
+		return
+	if body == null:
+		_forget_road_shapes(null)
+		return
+	if not _road_shape_queue.is_empty():
+		var index: int = _road_shape_queue.pop_back()
+		var owner_id: int = _road_owners.get(index, -1)
+		if owner_id >= 0:
+			body.remove_shape_owner(owner_id)
+		_road_owners.erase(index)
+		var faces: PackedVector3Array = _road_target.get(index, PackedVector3Array())
+		if faces.is_empty():
+			_road_chunk_faces.erase(index)
+		else:
+			_road_chunk_faces[index] = faces
+			_road_owners[index] = _add_ground_shape(faces)
+		return
+	var whole_owner: int = _ground_owners.get(FEATURE_OWNER, -1)
+	if whole_owner >= 0 and _road_split:
+		body.remove_shape_owner(whole_owner)
+		_ground_owners.erase(FEATURE_OWNER)
+
+## True while the road collision by chunk still has work.
+func _edit_work_left() -> bool:
+	return not _edit_roads.is_empty() or not _edit_chunks.is_empty() or _road_shapes_busy()
+
+func _road_shapes_busy() -> bool:
+	return not _road_cut.is_empty() or not _road_shape_queue.is_empty() or (_road_split and _ground_owners.get(FEATURE_OWNER, -1) >= 0)
+
 ## The shape of `key` (a chunk, FEATURE_OWNER) on the whole-ground body.
 func _replace_ground_shape(body: StaticBody3D, key: Vector2i, faces: PackedVector3Array) -> void:
+	if key == FEATURE_OWNER:
+		_forget_road_shapes(body)
 	var owner_id: int = _ground_owners.get(key, -1)
 	if owner_id >= 0:
 		body.remove_shape_owner(owner_id)
@@ -813,11 +917,13 @@ func _step_edit_roads() -> void:
 	var split: bool = _edit_roads.get("split", true)
 	_edit_roads = {}
 	if not split:
-		# Ground built whole: one road mesh and one collision shape.
+		# Ground built whole: one road mesh; its collision cut by chunk on a
+		# worker, only the chunks whose faces changed replaced, one per frame
+		# (one shape of the whole network takes ~9 ms to make).
 		var faces := _builder.finish_feature_mesh(_terrain, job)
 		var body := _terrain.get_node_or_null(GROUND_COLLISION_NAME) as StaticBody3D
 		if body != null:
-			_replace_ground_shape(body, FEATURE_OWNER, faces)
+			_start_road_shapes(faces)
 		elif _terrain.has_node(Meta.GENERATED_COLLISION_BODY_NAME):
 			_builder.rebuild_collision(_terrain, faces)
 		if again:
@@ -1008,14 +1114,17 @@ func _process(delta: float) -> void:
 		_run(_build_budget_ms())
 	elif _streaming:
 		_stream(delta)
-	if is_finished and not _ground_streaming and (not _edit_roads.is_empty() or not _edit_chunks.is_empty()):
+	if is_finished and not _ground_streaming and _edit_work_left():
 		# Ground built whole: an edit's chunks and roads / rivers come from
-		# worker threads (_start_edit_chunks, _start_edit_roads).
+		# worker threads (_start_edit_chunks, _start_edit_roads), then the
+		# roads' collision by chunk (_step_road_shapes).
 		if not _edit_chunks.is_empty():
 			_step_edit_chunks()
 		if not _edit_roads.is_empty():
 			_step_edit_roads()
-		if _edit_roads.is_empty() and _edit_chunks.is_empty() and not _streaming:
+		elif _road_shapes_busy():
+			_step_road_shapes()
+		if not _edit_work_left() and not _streaming:
 			is_streaming_idle = true
 			set_process(false)
 
@@ -1277,7 +1386,7 @@ func _retarget(focus: Vector2) -> void:
 			if collided_mask != (built & _collision_layers):
 				_stream_queue.append([distance, c, 0])
 	_stream_queue.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
-	is_streaming_idle = _stream_queue.is_empty() and _stream_job.is_empty() and _edit_chunks.is_empty() and _edit_roads.is_empty()
+	is_streaming_idle = _stream_queue.is_empty() and _stream_job.is_empty() and not _edit_work_left()
 
 ## Every chunk of the grid, row by row.
 func _all_chunks() -> Array:
@@ -2189,6 +2298,7 @@ func editor_refresh_collision(feature_faces: PackedVector3Array) -> void:
 	if body:
 		for owner_id in body.get_shape_owners():
 			body.remove_shape_owner(owner_id)
+		_forget_road_shapes(null)
 		_ground_owners.clear()
 		_ground_owners[FEATURE_OWNER] = _add_ground_shape(feature_faces)
 
