@@ -499,11 +499,19 @@ static func _update_ground_caster(terrain: Node3D, chunk: MeshInstance3D, caster
 		NodeNames.add(chunk, caster)
 		if chunk.owner != null:
 			caster.owner = chunk.owner
+	# Ground Casts Shadows off: hidden and empty. A visible MeshInstance3D
+	# that casts no shadow is drawn like any other object (the whole ground
+	# again, upside down); apply_ground_shadows rebuilds it when turned on.
+	var setting := _ground_shadow_setting(terrain)
+	caster.cast_shadow = setting
+	caster.visible = setting != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if not caster.visible:
+		caster.mesh = null
+		return
 	if not caster_arrays.is_empty():
 		caster.mesh = MeshUtils.caster_mesh(caster_arrays)
 	else:
 		caster.mesh = MeshUtils.back_face_caster(chunk.mesh as ArrayMesh) if chunk.mesh is ArrayMesh else null
-	caster.cast_shadow = _ground_shadow_setting(terrain)
 
 ## Gives every ground chunk the terrain's Ground Casts Shadows setting
 ## (Meta.GROUND_SHADOWS), without rebuilding the ground. Chunks of scenes
@@ -518,12 +526,16 @@ static func apply_ground_shadows(terrain: Node3D) -> void:
 		if chunk == null:
 			continue
 		var caster := chunk.get_node_or_null(Meta.GROUND_SHADOW_NAME) as MeshInstance3D
-		if caster == null:
+		var on := setting != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		if caster == null or (on and caster.mesh == null):
 			_update_ground_caster(terrain, chunk)
 		else:
 			chunk.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 			if caster.cast_shadow != setting:
 				caster.cast_shadow = setting
+			caster.visible = on
+			if not on:
+				caster.mesh = null
 
 ## `with_details` false: ground only, the detail nodes are kept (they are in
 ## terrain space, so they stay in place when chunk keys change).

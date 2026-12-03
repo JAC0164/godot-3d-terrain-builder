@@ -99,10 +99,13 @@ materials/
   material_factory.gd     terrain / road / water materials (terrain ones cached)
   terrain_splat.gdshader  blended textured ground styles (splat weights in
                           CUSTOM0 / CUSTOM1, mean colours far away, steep
-                          facets projected on a vertical plane)
+                          facets projected on a vertical plane; vertex
+                          colours made linear per vertex, as StandardMaterial3D;
+                          no PBR variant on the Compatibility renderer)
   river_water.gdshader    water shader (screen-space refraction; plugin rivers:
                           flowing ripples + depth look, after Waterways)
-  river_water_mobile.gdshader  same without refraction ("Mobile Water"; phones always, MaterialFactory.phone_water)
+  river_water_mobile.gdshader  same without refraction, Lambert diffuse ("Mobile Water"; phones and the
+                          Compatibility renderer always, MaterialFactory.phone_water)
   detail_wind.gdshader    detail material + wind sway (shrub / tree profiles, back faces culled)
   detail_wind_two_sided.gdshader  same for grass, drawn from both sides
   detail_wind.gdshaderinc shared code of both (back faces keep the upward normal)
@@ -252,6 +255,10 @@ ui/
   away from the sun reach the shadow map, so the lit ground (most of the
   map) is no longer drawn there; mounds keep the same shadow, and the drop
   avoids speckles on faces edge-on to the sun. No sun direction is needed.
+  With Ground Casts Shadows off the child is hidden and empty (a visible
+  MeshInstance3D that casts no shadow is drawn like any object: the whole
+  ground again, upside down; measured 10-35 fewer draws, 20-30 % fewer
+  triangles per view); turning it on again rebuilds it.
   A separate node, not `ArrayMesh.shadow_mesh`: Forward+ also uses the
   shadow mesh for its depth prepass, where reversed faces would vanish.
   Measured at 1080p on an Iris Xe: ~0.6 ms of the ~0.75 ms the ground's
@@ -664,7 +671,8 @@ ui/
   from there to the end (`visibility_range_begin`, no fade: no transparency
   on phones). Its `custom_aabb` is the full set's box so both switch at the
   same distance. Savanna 128 m: 86 nodes, 28 579 -> 14 309 instances far
-  away, 41 us of copy per node on the main thread, +0.9 MB. Counting and
+  away, +0.9 MB. The half is written while scattering (`Rule.half`,
+  `ENTRY_HALF`, in the budgeted `build_step`), so `apply()` only uploads it. Counting and
   fingerprint tools skip `_Details_Far` (`count_instances`,
   `hash_everything.gd`, the smoke test). Checked by `check_far_thinning.gd`.
 - Game API (`LowpolyTerrainRuntime`, no Inspector setting): get_height /
@@ -691,7 +699,10 @@ ui/
   boxes as `_corner_levels`), minus the surface drop of the first river,
   plus the feature offset; the same two triangles per cell. So under water
   is `pos.y < get_water_level(pos)`. Savanna 256 cells with a 16 m river:
-  7 ms the first call, ~25 us per call. Checked by `check_water_level.gd`
+  7 ms the first call, ~25 us per call. After `commit_edits()` the runtime
+  makes a new query but keeps the river index when no river was near the
+  edits (`share_water`: 14-15 ms -> 0.4 ms for the next call, same levels).
+  Checked by `check_water_level.gd`
   (every water triangle, every cell); `bench/explore.gd --fleuve` turns the
   view blue under the water.
 - Edits in game (`TerrainEdits`, pure data like `Brush`): set_height /
@@ -721,7 +732,10 @@ ui/
   road collision cut by chunk holds every road face and a ray hits it).
   `export_edits()` =
   the heights and cell styles that differ from the data at load (or after
-  the generated map): for each 32 x 32 block that holds some, a bit mask of
+  the generated map). The data before the edits is kept by block
+  (`TerrainEdits.base_of` / `keep_heights` / `keep_styles`): each 32 x 32
+  block the first time an edit or an import reaches it, not a copy of the
+  whole map (~8 MB on 1024). For each kept block that changed, a bit mask of
   the changed values, then those values (raw, current). zstd-packed with a
   "LTE2" header, its size follows the edited area, not the distance between
   edits (5 small holes far apart: about 1 KB, where one rectangle around

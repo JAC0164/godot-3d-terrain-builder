@@ -274,9 +274,9 @@ func _old_format(t: Node3D, base: Dictionary) -> PackedByteArray:
 		"cell_active": t.get_meta(Meta.CELL_ACTIVE, PackedByteArray()),
 	}
 	var before := common.duplicate()
-	before.merge(base)
+	before.merge(TerrainEdits.base_arrays(t, base))
 	var after := common.duplicate()
-	after.merge(TerrainEdits.base_of(t))
+	after.merge({"heights": t.get_meta(Meta.HEIGHTS), "cell_styles": t.get_meta(Meta.CELL_STYLES)})
 	var delta: Dictionary = TerrainSnapshot.delta_pair(before, after)[1]
 	delta.erase("mask")
 	delta.erase("cell_active")

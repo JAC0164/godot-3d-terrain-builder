@@ -2,7 +2,10 @@ extends SceneTree
 ## The ground's shadow comes from back-face casters (MeshUtils.back_face_caster):
 ##   1. a runtime-built map: every chunk casts nothing and has a shadow-only
 ##      _GroundShadow child with as many triangles as the chunk;
-##   2. Ground Casts Shadows off / on (TerrainBuilder.apply_ground_shadows);
+##   2. Ground Casts Shadows off / on (TerrainBuilder.apply_ground_shadows):
+##      off = caster hidden and empty (a visible non-casting caster would be
+##      drawn as a 2nd ground), on again = rebuilt; a map built with it off
+##      gets hidden empty casters;
 ##   3. a scene saved before the casters (scenes/savanna_128.tscn) gets them
 ##      when it loads.
 ##   godot --headless --path . --script res://tools/check_ground_shadow.gd
@@ -34,7 +37,10 @@ func _initialize() -> void:
 	_check_casters("ground shadows off", terrain, GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, false)
 	terrain.set_meta(Meta.GROUND_SHADOWS, true)
 	TerrainBuilder.apply_ground_shadows(terrain)
-	_check_casters("ground shadows on again", terrain, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, false)
+	_check_casters("ground shadows on again", terrain, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY, true)
+	terrain.set_meta(Meta.GROUND_SHADOWS, false)
+	runtime.build()
+	_check_casters("built with ground shadows off", terrain, GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, false)
 	terrain.queue_free()
 
 	var scene := (load("res://scenes/savanna_128.tscn") as PackedScene).instantiate()
@@ -60,6 +66,14 @@ func _check_casters(label: String, terrain: Node3D, expected: int, count_triangl
 			var caster := chunk.get_node_or_null(Meta.GROUND_SHADOW_NAME) as MeshInstance3D
 			if chunk.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
 				bad.append("%s casts" % chunk.name)
+			if expected == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+				if caster == null:
+					bad.append("%s has no caster node" % chunk.name)
+				elif caster.visible or caster.mesh != null or caster.cast_shadow != expected:
+					bad.append("%s caster visible %s, mesh %s" % [chunk.name, caster.visible, caster.mesh != null])
+				continue
+			if caster != null and not caster.visible:
+				bad.append("%s caster hidden" % chunk.name)
 			if caster == null or caster.mesh == null:
 				bad.append("%s has no caster" % chunk.name)
 				continue

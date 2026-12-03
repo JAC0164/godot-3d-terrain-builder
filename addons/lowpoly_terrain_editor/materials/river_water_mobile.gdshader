@@ -2,9 +2,11 @@
 // Cheaper on mobile GPUs and the Compatibility renderer. Same look as
 // river_water.gdshader with Refraction Strength = 0; the plugin's rivers
 // take their colour and clarity from the depth stored in the mesh (no
-// depth texture) and their ripples use one scale instead of two.
+// depth texture) and their ripples use one scale instead of two, and
+// Lambert diffuse instead of Burley (cheaper per pixel, the same look on
+// water this smooth and see-through).
 shader_type spatial;
-render_mode blend_mix, depth_draw_always, cull_back, diffuse_burley, specular_schlick_ggx;
+render_mode blend_mix, depth_draw_always, cull_back, diffuse_lambert, specular_schlick_ggx;
 
 uniform vec4 water_color : source_color = vec4(0.12, 0.38, 0.55, 0.72);
 uniform sampler2D albedo_texture : source_color, filter_linear_mipmap, repeat_enable;

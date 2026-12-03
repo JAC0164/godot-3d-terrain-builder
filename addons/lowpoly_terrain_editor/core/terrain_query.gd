@@ -205,6 +205,21 @@ func get_water_level(global_position: Vector3) -> float:
 		h = h00 + tz * (h01 - h00) + tx * (h11 - h01)
 	return (_transform * Vector3(local.x, h, local.z)).y
 
+## Takes `other`'s river index for get_water_level() when it has one and
+## covers the same grid and rivers: for a newer query of the same terrain
+## after edits that touched no river (LowpolyTerrainRuntime), so the index is
+## not made again. The water levels follow the ground along the rivers only.
+func share_water(other: LowpolyTerrainQuery) -> void:
+	if other == null or not other._water_ready or _water_ready:
+		return
+	if other._resolution != _resolution or other._world_size != _world_size or other._feature_offset != _feature_offset or other._rivers != _rivers:
+		return
+	_water_ready = true
+	_water_lines = other._water_lines
+	_water_drop = other._water_drop
+	_cell_buckets = other._cell_buckets
+	_level_buckets = other._level_buckets
+
 ## Indexes the rivers for get_water_level(), as RiverMesher.water_begin()
 ## sees them: water cells within width / 2 + 0.7 cell of the drawn line,
 ## levels from RiverMesher.water_levels() (the line resampled every cell).

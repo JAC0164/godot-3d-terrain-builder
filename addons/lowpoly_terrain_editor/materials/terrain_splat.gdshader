@@ -75,17 +75,29 @@ varying vec3 ground_pos;
 varying vec3 ground_normal;
 varying vec4 weights_a;
 varying vec4 weights_b;
+// COLOR.rgb and the texture shade (COLOR.a * 2), linear.
+varying vec3 base_color;
+varying float base_shade;
+
+// Same conversion as StandardMaterial3D's vertex_color_is_srgb.
+vec3 to_linear(vec3 c) {
+	return mix(pow((c + vec3(0.055)) * (1.0 / 1.055), vec3(2.4)), c * (1.0 / 12.92), lessThan(c, vec3(0.04045)));
+}
 
 void vertex() {
 	ground_pos = VERTEX;
 	ground_normal = NORMAL;
 	weights_a = CUSTOM0;
 	weights_b = CUSTOM1;
-}
-
-// Same conversion as StandardMaterial3D's vertex_color_is_srgb.
-vec3 to_linear(vec3 c) {
-	return mix(pow((c + vec3(0.055)) * (1.0 / 1.055), vec3(2.4)), c * (1.0 / 12.92), lessThan(c, vec3(0.04045)));
+	// Per vertex, like StandardMaterial3D does it for the untextured ground
+	// (a pow() per pixel saved), and not when the output is sRGB already
+	// (Compatibility renderer).
+	base_color = COLOR.rgb;
+	base_shade = COLOR.a * 2.0;
+	if (!OUTPUT_IS_SRGB) {
+		base_color = to_linear(base_color);
+		base_shade = to_linear(vec3(base_shade)).r;
+	}
 }
 
 // Weights under 1/255 are interpolation leftovers: skipped.
@@ -196,14 +208,14 @@ void fragment() {
 		rough_sum += r[i] * b;
 		tex_total += b;
 	}
-	vec3 base = to_linear(COLOR.rgb);
+	vec3 base = base_color;
 	float plain_b = plain > EPS ? max(plain - floor_score, 0.0) : 0.0;
 	vec3 albedo = base * plain_b;
 	if (tex_total > 0.0) {
 		vec3 detail = tex_sum / tex_total;
 		vec3 mean = mean_sum / tex_total;
 		// The shade multiplied the sRGB colour of untextured faces: same here.
-		float shade = to_linear(vec3(COLOR.a * 2.0)).r;
+		float shade = base_shade;
 		// Waterholes: the grain of the texture (brightness / its mean) in the
 		// baked colour.
 		vec3 tinted = base * (dot(detail, LUMA) / max(dot(mean, LUMA), 0.02));

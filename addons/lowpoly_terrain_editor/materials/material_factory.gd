@@ -264,6 +264,10 @@ static func splat_layers(terrain: Node3D) -> Array[int]:
 ## variant of its shader when there is one. Same mesh either way.
 static func splat_pbr_layers(terrain: Node3D) -> Array[int]:
 	var result: Array[int] = []
+	# The Compatibility renderer (OpenGL) has too few texture units for the
+	# 15 of the PBR variant beside its own (shadows, sky): colour only.
+	if compatibility_renderer():
+		return result
 	var layers := splat_layers(terrain)
 	for i in layers.size():
 		if result.size() >= MAX_PBR_LAYERS:
@@ -453,7 +457,7 @@ static func editable_road_material(color: Color) -> StandardMaterial3D:
 ## A copy of the built-in water to edit (Customise Water): its shader and
 ## values, with an editable ripple texture (NoiseTexture2D).
 static func editable_water_material(color: Color) -> ShaderMaterial:
-	var material := built_in_water_material({"color": color})
+	var material := built_in_water_material({"color": color}).duplicate() as ShaderMaterial
 	material.resource_name = "Water"
 	material.shader = RiverWaterShader
 	material.set_shader_parameter("refraction_strength", Meta.DEFAULT_RIVER_REFRACTION)
@@ -493,9 +497,15 @@ static func generated_water_normal() -> Texture2D:
 
 ## Phones always get the water without refraction: the refraction copies the
 ## whole screen (with mipmaps) every frame a river is seen, ~7-8 ms on a
-## Mali-G57 phone (test_project/AUDIT_PERF_MOBILE.md).
+## Mali-G57 phone (test_project/AUDIT_PERF_MOBILE.md). So does the
+## Compatibility renderer (low-end devices, web; its screen copy has no
+## mipmaps for the blur).
 static func phone_water() -> bool:
-	return OS.has_feature("mobile")
+	return OS.has_feature("mobile") or compatibility_renderer()
+
+## True when the game runs on the Compatibility renderer (OpenGL).
+static func compatibility_renderer() -> bool:
+	return RenderingServer.get_current_rendering_method() == "gl_compatibility"
 
 ## Water material of a river. A river that follows the biome gets the
 ## biome's Water Material, else the built-in water with its Water Color; an
@@ -543,10 +553,19 @@ static func _without_refraction(material: Material) -> Material:
 	return copy
 
 ## The built-in water: `look` holds the river look fields (FeatureStyle.
-## RIVER_LOOK_FIELDS); missing ones take their defaults.
+## RIVER_LOOK_FIELDS); missing ones take their defaults. Shared per look,
+## like the roads: the same material every rebuild, so a rebuilt river group
+## keeps its draw state and the runtime sees its chunks unchanged
+## (a new material per call made every river chunk swap its pieces after
+## each edit). Do not change the returned material: duplicate() it.
 static func built_in_water_material(look: Dictionary, mobile_water: bool = false) -> ShaderMaterial:
 	var feature := look
+	var key := "water|%s|%s" % [mobile_water or phone_water(), _look_key(feature)]
+	var cached: ShaderMaterial = _terrain_material_cache.get(key, null)
+	if cached:
+		return cached
 	var material := ShaderMaterial.new()
+	_terrain_material_cache[key] = material
 	material.resource_name = "LowPoly River Water"
 	var raw_refraction: float = feature.get("refraction", Meta.DEFAULT_RIVER_REFRACTION)
 	var refraction: float = maxf(raw_refraction, 0.0)
@@ -580,3 +599,17 @@ static func built_in_water_material(look: Dictionary, mobile_water: bool = false
 	if material.shader == RiverWaterShader:
 		material.set_shader_parameter("refraction_strength", refraction)
 	return material
+
+## Cache key of a river look (FeatureStyle.RIVER_LOOK_FIELDS; the other
+## fields, like the points, do not change the material): its values,
+## resources by instance id.
+static func _look_key(look: Dictionary) -> String:
+	var parts := PackedStringArray()
+	for name: String in FeatureStyle.RIVER_LOOK_FIELDS:
+		var value: Variant = look.get(name, null)
+		var text := var_to_str(value)
+		if value is Object:
+			var object: Object = value
+			text = "#%d" % object.get_instance_id()
+		parts.append("%s=%s" % [name, text])
+	return ";".join(parts)

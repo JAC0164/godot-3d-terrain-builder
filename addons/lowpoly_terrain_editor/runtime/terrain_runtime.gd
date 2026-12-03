@@ -248,6 +248,9 @@ var _chunk_face_cache: Dictionary = {}
 var _road_pieces: Dictionary = {}
 var _road_faces: Dictionary = {}
 var _road_queue: Array = []
+# Chunks of _road_queue whose old road / river piece is swapped for the new
+# one when their turn comes (after an edit): never a frame without it.
+var _road_replace: Dictionary = {}
 ## Vector2i -> the chunk's ground collision body (CHUNK_COLLISION_NAME).
 var _ground_shapes: Dictionary = {}
 ## [distance, Vector2i] chunks waiting for their collision shape.
@@ -286,13 +289,17 @@ var _shape_dirty: Dictionary = {}
 ## Answers of get_height() & co (null = made again from the data at the next
 ## question).
 var _query: LowpolyTerrainQuery = null
+# The last query whose river index (get_water_level) still holds: edits since
+# it were all away from the rivers (_rebuild_edited). The next query takes its
+# index instead of making it again (~20 ms on a phone for a 256 map).
+var _water_source: LowpolyTerrainQuery = null
 
 # Edits made in game (set_height & co, commit_edits).
 ## Area (terrain-local X / Z) of the edits not committed yet.
 var _edit_rect := Rect2()
 var _has_edits := false
-## The heights and cell styles before the first edit (TerrainEdits.base_of),
-## what export_edits() compares with.
+## The heights and cell styles before the edits (TerrainEdits.base_of: the
+## blocks they reached), what export_edits() compares with.
 var _edit_base: Dictionary = {}
 ## Shape owner of each chunk (and FEATURE_OWNER) on the GROUND_COLLISION_NAME
 ## body: an edit replaces only its chunks' shapes.
@@ -494,6 +501,7 @@ func bake_navigation(region: NavigationRegion3D = null, bounds: AABB = AABB(), o
 ## edits made through this node do it themselves).
 func refresh_query() -> void:
 	_query = null
+	_water_source = null
 
 # -----------------------------------------------------------------------------
 # Changing the ground in game. set_height / raise_area / flatten_area /
@@ -512,7 +520,7 @@ func set_height(global_position: Vector3, height: float) -> void:
 	if t == null:
 		return
 	var local := t.to_local(Vector3(global_position.x, height, global_position.z))
-	_add_edit(TerrainEdits.set_level(t, Vector2(local.x, local.z), local.y))
+	_add_edit(TerrainEdits.set_level(t, Vector2(local.x, local.z), local.y, _edit_base))
 
 ## The ground raised by `amount` metres at `center` (X / Z), less and less
 ## towards `radius`, not past it. Negative `amount`: lowered (a crater).
@@ -522,7 +530,7 @@ func raise_area(center: Vector3, radius: float, amount: float) -> void:
 		return
 	var local := t.to_local(center)
 	var scale := t.global_transform.basis.get_scale()
-	_add_edit(TerrainEdits.shape(t, TerrainEdits.Op.RAISE, Vector2(local.x, local.z), radius / maxf(scale.x, 0.0001), amount / maxf(scale.y, 0.0001)))
+	_add_edit(TerrainEdits.shape(t, TerrainEdits.Op.RAISE, Vector2(local.x, local.z), radius / maxf(scale.x, 0.0001), amount / maxf(scale.y, 0.0001), _edit_base))
 
 ## The ground brought to the global height `height` within `radius` of
 ## `center` (X / Z): fully in the middle, blending into the slope at the edge.
@@ -532,7 +540,7 @@ func flatten_area(center: Vector3, radius: float, height: float) -> void:
 		return
 	var local := t.to_local(Vector3(center.x, height, center.z))
 	var scale := t.global_transform.basis.get_scale()
-	_add_edit(TerrainEdits.shape(t, TerrainEdits.Op.FLATTEN, Vector2(local.x, local.z), radius / maxf(scale.x, 0.0001), local.y))
+	_add_edit(TerrainEdits.shape(t, TerrainEdits.Op.FLATTEN, Vector2(local.x, local.z), radius / maxf(scale.x, 0.0001), local.y, _edit_base))
 
 ## Palette style `style` (get_ground_style, find_ground_style) on the cells
 ## within `radius` of `center` (X / Z), at least the cell under it.
@@ -542,7 +550,7 @@ func paint_style(center: Vector3, radius: float, style: int) -> void:
 		return
 	var local := t.to_local(center)
 	var scale := t.global_transform.basis.get_scale()
-	_add_edit(TerrainEdits.paint(t, Vector2(local.x, local.z), radius / maxf(scale.x, 0.0001), style))
+	_add_edit(TerrainEdits.paint(t, Vector2(local.x, local.z), radius / maxf(scale.x, 0.0001), style, _edit_base))
 
 ## Palette style id of the biome ground style `style_name` (as
 ## get_ground_style_name() names it, e.g. &"Mud"), -1 when the map has none.
@@ -577,6 +585,7 @@ func commit_edits() -> void:
 		_edit_rect = Rect2()
 		_has_edits = false
 		_query = null
+		_water_source = null
 		return
 	if _terrain != null and not is_ground_ready:
 		if not terrain_ready.is_connected(commit_edits):
@@ -603,7 +612,7 @@ func import_edits(data: PackedByteArray) -> bool:
 	var t := _edit_target()
 	if t == null:
 		return false
-	var area: Variant = TerrainEdits.import_edits(t, data)
+	var area: Variant = TerrainEdits.import_edits(t, data, _edit_base)
 	if area == null:
 		return false
 	var rect: Rect2 = area
@@ -630,6 +639,11 @@ func _add_edit(rect: Rect2) -> void:
 	_has_edits = true
 
 func _rebuild_edited(t: Node3D, rect: Rect2) -> void:
+	var river_near := RiverMesher.any_river_near(t, rect)
+	if river_near:
+		_water_source = null
+	elif _query != null:
+		_water_source = _query
 	_query = null
 	if _terrain == null:
 		_terrain = t
@@ -639,7 +653,7 @@ func _rebuild_edited(t: Node3D, rect: Rect2) -> void:
 	var keys := _builder.chunks_for_local_rect(t, rect)
 	# A river's level follows the ground along it: its bed may move far from
 	# the edit.
-	if RiverMesher.any_river_near(t, rect):
+	if river_near:
 		for key in _builder.rebuild_river_carve_near(t, rect):
 			if not keys.has(key):
 				keys.append(key)
@@ -946,17 +960,22 @@ func _step_edit_roads() -> void:
 		_road_pieces[Vector2i(index % _chunk_count, index / _chunk_count)] = chunks[index]
 	for index: int in chunk_faces:
 		_road_faces[Vector2i(index % _chunk_count, index / _chunk_count)] = chunk_faces[index]
+	# The changed pieces are swapped in the road queue, within the frame
+	# budget (each one decompresses and uploads a mesh): nearest first.
+	var queued := false
 	for key: Vector2i in _ground.keys():
 		if old_pieces.get(key) != _road_pieces.get(key):
-			var chunk := _chunk_node(key)
-			var old_roads := chunk.get_node_or_null(ROADS_NAME) if chunk != null else null
-			if old_roads != null:
-				chunk.remove_child(old_roads)
-				old_roads.queue_free()
-			_attach_roads(key)
+			if _road_pieces.has(key):
+				_road_replace[key] = true
+				_road_queue.append([_chunk_distance(key, _ground_focus), key])
+				queued = true
+			else:
+				_remove_roads(key)
 		if old_faces.get(key) != _road_faces.get(key) and _ground_shapes.has(key):
 			_shape_dirty[key] = true
 			_shape_queue.push_front([0.0, key])
+	if queued:
+		_road_queue.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
 	if again:
 		_start_edit_roads()
 
@@ -964,6 +983,9 @@ func _current_query() -> LowpolyTerrainQuery:
 	var t := _target()
 	if _query == null:
 		_query = get_query()
+		if _water_source != null:
+			_query.share_water(_water_source)
+			_water_source = null
 	elif t != null and t.is_inside_tree() and t.global_transform != _query.get_transform():
 		_query.set_transform(t.global_transform)
 	return _query
@@ -978,6 +1000,7 @@ func _query_carve(t: Node3D) -> PackedFloat32Array:
 ## Forgets the previous build (a new build() starts from scratch).
 func _reset_build_state() -> void:
 	_query = null
+	_water_source = null
 	# The edits stay in the data (and in _edit_base's comparison) unless a
 	# new map is generated.
 	_edit_rect = Rect2()
@@ -1021,6 +1044,7 @@ func _reset_build_state() -> void:
 	_road_pieces.clear()
 	_road_faces.clear()
 	_road_queue.clear()
+	_road_replace.clear()
 	_far_on = false
 	_far_blocks.clear()
 	_far_masks.clear()
@@ -1599,6 +1623,9 @@ func _pump_ground(budget_usec: int, with_far: bool = true) -> bool:
 		while not _road_queue.is_empty() and not _over(start, budget_usec):
 			var queued_road: Array = _road_queue.pop_front()
 			var road_chunk: Vector2i = queued_road[1]
+			if _road_replace.has(road_chunk):
+				_road_replace.erase(road_chunk)
+				_remove_roads(road_chunk)
 			_attach_roads(road_chunk)
 		var far_done := _far_queue.is_empty() or not with_far
 		var done := _ground_queue.is_empty() and _hole_queue.is_empty() and far_done and _ground_tasks.is_empty() \
@@ -1669,6 +1696,14 @@ func _take_road_pieces(job: Dictionary) -> void:
 			shape.set_faces(FeatureMesher.unpack_faces(packed_faces))
 			body.shape_owner_add_shape(body.create_shape_owner(body), shape)
 	_road_queue.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
+
+## Takes a chunk's piece of the roads and rivers away.
+func _remove_roads(c: Vector2i) -> void:
+	var chunk := _chunk_node(c)
+	var old_roads := chunk.get_node_or_null(ROADS_NAME) if chunk != null else null
+	if old_roads != null:
+		chunk.remove_child(old_roads)
+		old_roads.queue_free()
 
 ## Puts a built chunk's piece of the roads and rivers under it (once).
 func _attach_roads(c: Vector2i) -> void:
@@ -1843,6 +1878,10 @@ func _free_far_block(block: Vector2i) -> void:
 	_far_blocks.erase(block)
 	_far_masks.erase(block)
 	_far_dirty.erase(block)
+	# Its heights too: kept for every block ever seen, they grew with the
+	# area explored (~2.5 MB for a 1024 map); made again on a worker if the
+	# block comes back.
+	_far_data.erase(block)
 	if is_instance_valid(node):
 		node.get_parent().remove_child(node)
 		node.queue_free()

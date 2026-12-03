@@ -35,6 +35,9 @@ const ENTRY_COUNT := 1
 const ENTRY_BUFFER := 2
 const ENTRY_LAYER := 3
 const ENTRY_MESH := 4
+## Dense layers: every other instance of ENTRY_BUFFER (the far half), made
+## while scattering so apply() only uploads it. Empty for the others.
+const ENTRY_HALF := 5
 ## Dense layers (Density from THIN_DENSITY per cell: the grass) keep one
 ## instance in two beyond THIN_FROM of their draw distance: a child FAR_NAME
 ## holds that half and takes over there (visibility_range_begin), the layer's
@@ -142,6 +145,9 @@ class Rule:
 	var lighten := 0.0
 	var count := 0
 	var buffer := PackedFloat32Array()
+	# Dense layer (THIN_DENSITY): instances 0, 2, 4... also go to `half`.
+	var thin := false
+	var half := PackedFloat32Array()
 
 static func settings(terrain: Node3D) -> Dictionary:
 	return {
@@ -566,6 +572,7 @@ static func build_step(job: Dictionary, budget_usec: int = 0) -> bool:
 				if count == 0:
 					continue
 				count = mini(count, MAX_PER_CELL)
+				var first_index := rule.count
 				rule.count += count
 				# Per-instance work is all inline (GDScript calls are costly):
 				# one 64-bit hash, remixed for more random bits, 16 bits each.
@@ -622,6 +629,8 @@ static func build_step(job: Dictionary, budget_usec: int = 0) -> bool:
 						axis_x.z, axis_y.z, axis_z.z, z0 + v * spacing,
 						minf(c.r * rule.tint_r * light, 1.0), minf(c.g * rule.tint_g * light, 1.0), minf(c.b * rule.tint_b * light, 1.0), 1.0,
 					])
+					if rule.thin and ((first_index + k) & 1) == 0:
+						rule.half.append_array(rule.buffer.slice(rule.buffer.size() - _STRIDE))
 		if stopped:
 			break
 		resume_x = min_x
@@ -639,7 +648,7 @@ static func build_result(job: Dictionary) -> Array:
 	var result := []
 	for rule: Rule in job["rules"]:
 		# In ENTRY_* order.
-		result.append([rule.node_name, rule.count, rule.buffer, rule.layer, rule.mesh])
+		result.append([rule.node_name, rule.count, rule.buffer, rule.layer, rule.mesh, rule.half])
 	return result
 
 ## Writes `entries` (from build()) into the detail nodes under `chunk`,
@@ -690,9 +699,11 @@ static func apply(terrain: Node3D, chunk: Node3D, entries: Array, add_child: Cal
 			# are in order, so it thins evenly). Same box as the full set: the
 			# switch distance is measured from the same centre.
 			var half_count := (count + 1) / 2
-			var half := PackedFloat32Array()
-			for i in half_count:
-				half.append_array(buffer.slice(2 * i * _STRIDE, (2 * i + 1) * _STRIDE))
+			var half: PackedFloat32Array = entry[ENTRY_HALF] if entry.size() > ENTRY_HALF else PackedFloat32Array()
+			if half.size() != half_count * _STRIDE:
+				half = PackedFloat32Array()
+				for i in half_count:
+					half.append_array(buffer.slice(2 * i * _STRIDE, (2 * i + 1) * _STRIDE))
 			far.multimesh = _multimesh(mesh, half_count, half)
 			far.custom_aabb = node.multimesh.get_aabb()
 			far.material_override = material
@@ -859,6 +870,7 @@ static func _compile(biome: TerrainBiome, density_scale: float, size_scale: floa
 			continue
 		var rule := Rule.new()
 		rule.layer = layer
+		rule.thin = layer.density >= THIN_DENSITY
 		rule.index = index
 		rule.node_name = node_name(index, layer.name)
 		rule.mesh = mesh
